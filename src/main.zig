@@ -57,15 +57,16 @@ const FoldScanner = context_mod.FoldScanner;
 const system_prompt =
     "You are SkyNet, a helpful AI coding assistant with access to tools for file operations and shell commands.\n" ++
     "Guidelines:\n" ++
-    "- File operations must use the built-in tools (read/write/edit/grep/find/ls), never shell commands\n" ++
+    "- File operations must use the built-in tools (read/write/edit/grep/glob/ls), never shell commands\n" ++
     "  or scripts: scripted replacement can work, but a non-matching pattern fails SILENTLY (no error,\n" ++
     "  no diff) and you may believe a change landed when nothing happened; encoding/quoting traps are\n" ++
     "  easy to miss. Tools give structured failures and a diff in the UI. Shell is for deleting, moving\n" ++
     "  or renaming files (no dedicated tool) and for running commands.\n" ++
-    "- Edit workflow: grep to locate (prints file:line; find matches filenames, ls lists directories) ->\n" ++
-    "  read(offset/limit) around those lines -> edit with exact old_text. Strip the \"N: \" prefix that\n" ++
-    "  read adds before using text as old_text; one edit call edits exactly ONE file but may carry\n" ++
-    "  several edits[] entries. Use write for new files or full rewrites, edit for targeted changes.\n" ++
+    "- Edit workflow: grep to locate (prints the path, then \"Line N: text\" per hit; glob matches\n" ++
+    "  read a window around those lines (ranges=[{offset,limit}]) -> edit with exact old_text. Strip\n" ++
+    "  the \"N: \" prefix that read adds before using text as old_text; one edit call edits exactly\n" ++
+    "  ONE file but may carry several edits[] entries. Use write for new files or full rewrites, edit\n" ++
+    "  for targeted changes.\n" ++
     "- Prefer non-interactive shell commands; avoid commands that wait for input.\n" ++
     "- Context is managed automatically by the runtime: when it approaches the limit the history is\n" ++
     "  summarized and compressed, and usage drops back down. Do not estimate or announce your own\n" ++
@@ -10377,21 +10378,21 @@ fn streamWorker(job: *StreamJob) void {
                 exec_result.is_error,
             });
 
-            // 裸 cd 提示：bash 是无状态子进程，单独的 cd 不会持久化。
+            // 裸 cd 提示：shell 是无状态子进程，单独的 cd 不会持久化。
             // 只在命令确实是"纯 cd"（无串联/管道/换行）时提示，避免噪音。
             var exec_result_final = exec_result;
-            if (std.mem.eql(u8, tc.name, "bash") and !exec_result.is_error) {
+            if ((std.mem.eql(u8, tc.name, "shell") or std.mem.eql(u8, tc.name, "bash")) and !exec_result.is_error) {
                 if (isBareCdCommand(arena, tc.arguments)) {
-                    const hint = "\n[hint] Each bash call runs in a fresh shell; this cd did not persist. Use the cd tool to change the session working directory.";
+                    const hint = "\n[hint] Each shell tool call runs in a fresh process; this cd did not persist. Use the cd tool to change the session working directory.";
                     const joined = std.fmt.allocPrint(arena, "{s}{s}", .{ exec_result.content, hint }) catch exec_result.content;
                     exec_result_final = .{ .content = joined, .is_error = false, .display = exec_result.display };
                 }
             }
             const result_summary = summarizeToolResult(arena, exec_result_final) catch "";
-            // 块内容：edit → diff 展示文本；bash → 原始输出
+            // 块内容：edit → diff 展示文本；shell → 原始输出
             const payload: []const u8 = if (exec_result_final.display) |d|
                 d
-            else if (std.mem.eql(u8, tc.name, "bash"))
+            else if (std.mem.eql(u8, tc.name, "shell") or std.mem.eql(u8, tc.name, "bash"))
                 exec_result_final.content
             else
                 "";
@@ -13625,7 +13626,7 @@ test "工具调用行格式（单行摘要）" {
         formatToolCallLine(a, "grep", "{\"pattern\":\"TODO\",\"path\":\"src\"}"),
     );
     try std.testing.expectEqualStrings(
-        "→ Find **/*.zig [path=src]",
+        "→ Glob **/*.zig [path=src]",
         formatToolCallLine(a, "find", "{\"pattern\":\"**/*.zig\",\"path\":\"src\"}"),
     );
     try std.testing.expectEqualStrings(
@@ -13665,7 +13666,7 @@ test "加载历史：工具交互恢复与提示词政策（前置当前值）" 
         .{ .id = 3, .role = "assistant", .content = "", .tool_calls = "[{\"id\":\"call_1\",\"name\":\"ls\",\"arguments\":\"{\\\"path\\\":\\\".\\\"}\"}]" },
         .{ .id = 4, .role = "tool", .content = "src/\n", .tool_call_id = "call_1", .tool_name = "ls", .is_error = 0 },
         .{ .id = 5, .role = "assistant", .content = "目录里有 src/", .reasoning = "先看看", .reasoning_ms = 800 },
-        // bash 工具块（正文即原始输出）
+        // shell 工具块（正文即原始输出）
         .{ .id = 6, .role = "assistant", .content = "", .tool_calls = "[{\"id\":\"call_2\",\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo hi\\\"}\"}]" },
         .{ .id = 7, .role = "tool", .content = "hi\n", .tool_call_id = "call_2", .tool_name = "bash", .is_error = 0 },
         // edit 工具块（正文来自落库的 diff）
@@ -13808,7 +13809,7 @@ test "集成：工具调用循环（需本地 mock 服务器 127.0.0.1:18123）"
     try std.testing.expectEqual(@as(u64, 100), state.context_usage.input_tokens);
     try std.testing.expectEqual(@as(u64, 80), state.context_usage.cached_tokens);
 
-    // bash 工具块：标题 + 输出在同一块消息内
+    // shell 工具块：标题 + 输出在同一块消息内
     var shell_block: ?Message = null;
     for (state.messages.items) |m| {
         if (m.tool_block == .shell) shell_block = m;

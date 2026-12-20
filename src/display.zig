@@ -11,9 +11,9 @@ const Allocator = std.mem.Allocator;
 /// 工具块渲染类型：shell 输出 / 行号 diff
 pub const ToolBlockKind = enum { shell, diff };
 
-/// 工具 → 块渲染类型（仅 bash/edit 使用块渲染）
+/// 工具 → 块渲染类型（仅 shell/edit 使用块渲染；bash 为旧名别名）
 pub fn toolBlockKind(name: []const u8) ?ToolBlockKind {
-    if (std.mem.eql(u8, name, "bash")) return .shell;
+    if (std.mem.eql(u8, name, "shell") or std.mem.eql(u8, name, "bash")) return .shell;
     if (std.mem.eql(u8, name, "edit")) return .diff;
     return null;
 }
@@ -67,6 +67,21 @@ pub fn formatBytes(buf: []u8, len: usize) []const u8 {
     return std.fmt.bufPrint(buf, "{d}.{d}KB", .{ kb100 / 10, kb100 % 10 }) catch "?";
 }
 
+/// 从参数 JSON 中取数组字段的长度（对象容错：单对象视为 1 个）
+fn jsonArrayLen(arena: Allocator, args_json: []const u8, field: []const u8) ?usize {
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch return null;
+    const obj = switch (parsed) {
+        .object => |o| o,
+        else => return null,
+    };
+    const v = obj.get(field) orelse return null;
+    return switch (v) {
+        .array => |a| a.items.len,
+        .object => 1,
+        else => null,
+    };
+}
+
 fn appendToolOpt(allocator: Allocator, list: *std.ArrayListUnmanaged(u8), comptime fmt: []const u8, args: anytype) void {
     if (list.items.len > 0) list.appendSlice(allocator, ", ") catch return;
     var buf: [256]u8 = undefined;
@@ -80,10 +95,12 @@ pub fn formatToolCallLine(arena: Allocator, name: []const u8, args_json: []const
         const path = extractJsonString(arena, args_json, "path") orelse return "→ Read";
         const offset = extractJsonInt(arena, args_json, "offset") orelse 0;
         const limit = extractJsonInt(arena, args_json, "limit") orelse 0;
-        if (limit <= 0 and offset <= 0) return std.fmt.allocPrint(arena, "→ Read {s}", .{path}) catch "→ Read";
+        const ranges = jsonArrayLen(arena, args_json, "ranges") orelse 0;
+        if (limit <= 0 and offset <= 0 and ranges == 0) return std.fmt.allocPrint(arena, "→ Read {s}", .{path}) catch "→ Read";
         var opts = std.ArrayListUnmanaged(u8).empty;
         if (limit > 0) appendToolOpt(arena, &opts, "limit={d}", .{limit});
         if (offset > 0) appendToolOpt(arena, &opts, "offset={d}", .{offset});
+        if (ranges > 0) appendToolOpt(arena, &opts, "ranges={d}", .{ranges});
         return std.fmt.allocPrint(arena, "→ Read {s} [{s}]", .{ path, opts.items }) catch "→ Read";
     }
     if (std.mem.eql(u8, name, "grep")) {
@@ -100,11 +117,11 @@ pub fn formatToolCallLine(arena: Allocator, name: []const u8, args_json: []const
         if (opts.items.len == 0) return std.fmt.allocPrint(arena, "→ Grep \"{s}\"", .{pattern}) catch "→ Grep";
         return std.fmt.allocPrint(arena, "→ Grep \"{s}\" [{s}]", .{ pattern, opts.items }) catch "→ Grep";
     }
-    if (std.mem.eql(u8, name, "find")) {
-        const pattern = extractJsonString(arena, args_json, "pattern") orelse return "→ Find";
+    if (std.mem.eql(u8, name, "glob") or std.mem.eql(u8, name, "find")) {
+        const pattern = extractJsonString(arena, args_json, "pattern") orelse return "→ Glob";
         const path = extractJsonString(arena, args_json, "path") orelse "";
-        if (path.len == 0 or std.mem.eql(u8, path, ".")) return std.fmt.allocPrint(arena, "→ Find {s}", .{pattern}) catch "→ Find";
-        return std.fmt.allocPrint(arena, "→ Find {s} [path={s}]", .{ pattern, path }) catch "→ Find";
+        if (path.len == 0 or std.mem.eql(u8, path, ".")) return std.fmt.allocPrint(arena, "→ Glob {s}", .{pattern}) catch "→ Glob";
+        return std.fmt.allocPrint(arena, "→ Glob {s} [path={s}]", .{ pattern, path }) catch "→ Glob";
     }
     if (std.mem.eql(u8, name, "ls")) {
         const path = extractJsonString(arena, args_json, "path") orelse "";
@@ -129,9 +146,9 @@ pub fn formatToolCallLine(arena: Allocator, name: []const u8, args_json: []const
     return std.fmt.allocPrint(arena, "→ {s}: {s}", .{ name, summary }) catch "→ ?";
 }
 
-/// 块标题行：`$ 命令` / `← Edit 路径`
+/// 块标题行：`$ 命令` / `← Edit 路径`（bash 为旧名别名）
 pub fn toolHeaderText(arena: Allocator, name: []const u8, args_json: []const u8) ?[]const u8 {
-    if (std.mem.eql(u8, name, "bash")) {
+    if (std.mem.eql(u8, name, "shell") or std.mem.eql(u8, name, "bash")) {
         const cmd = extractJsonString(arena, args_json, "command") orelse return null;
         return std.fmt.allocPrint(arena, "$ {s}", .{cmd}) catch null;
     }
@@ -263,6 +280,14 @@ test "display: 调用行与块标题（含退化）" {
         formatToolCallLine(a, "read", "{\"path\":\"src/main.zig\",\"offset\":2012,\"limit\":30}"),
     );
     try testing.expectEqualStrings("→ Read src/main.zig", formatToolCallLine(a, "read", "{\"path\":\"src/main.zig\"}"));
+    try testing.expectEqualStrings(
+        "→ Read src/main.zig [ranges=2]",
+        formatToolCallLine(a, "read", "{\"path\":\"src/main.zig\",\"ranges\":[{\"offset\":10,\"limit\":5},{\"offset\":99,\"limit\":2}]}"),
+    );
+    try testing.expectEqualStrings(
+        "→ Read src/main.zig [ranges=1]",
+        formatToolCallLine(a, "read", "{\"path\":\"src/main.zig\",\"ranges\":{\"offset\":10,\"limit\":5}}"),
+    );
     try testing.expectEqualStrings("→ List .", formatToolCallLine(a, "ls", "{}"));
 
     try testing.expectEqualStrings("$ echo hi", toolHeaderText(a, "bash", "{\"command\":\"echo hi\"}").?);

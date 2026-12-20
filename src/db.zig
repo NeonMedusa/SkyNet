@@ -681,7 +681,7 @@ pub const Db = struct {
     fn computeDisplayMeta(msg: NewMessage) DisplayMeta {
         var kind: i64 = 0;
         if (std.mem.eql(u8, msg.role, "tool")) {
-            if (std.mem.eql(u8, msg.tool_name, "bash")) {
+            if (std.mem.eql(u8, msg.tool_name, "shell") or std.mem.eql(u8, msg.tool_name, "bash")) {
                 kind = 2;
             } else if (std.mem.eql(u8, msg.tool_name, "edit")) {
                 kind = 3;

@@ -14,7 +14,7 @@
 | 我想做的事 | 先看这里 |
 |---|---|
 | 改 AI 请求/响应/SSE 解析 | `src/ai.zig`：`streamMessage`、`buildRequestBody`、`handleLine` |
-| 改工具（read/write/edit/bash/grep/find/ls） | `src/tools.zig`：`tool_defs`（schema）、`executeWithEnv`（分发）、`toolXxx` |
+| 改工具（read/write/edit/shell/grep/glob/ls） | `src/tools.zig`：`tool_defs`（schema）、`executeWithEnv`（分发）、`toolXxx`；旧名 `bash`/`find` 作为别名继续可用 |
 | 改 TUI 渲染/布局 | `src/main.zig`：`drawFrame`（总入口）、`drawMessages`、`drawInput` |
 | 改对话回合/工具循环 | `src/main.zig`：`streamWorker`（worker 主循环）、`pumpStream`（主线程消费） |
 | 改上下文压缩 | `src/main.zig`：`compactJobHistory`（中途）、`compactionExecute`（手动/CLI）；`src/context.zig` 纯计算 |
@@ -101,7 +101,7 @@ stub（实时折叠在 `maybeFoldOldToolOutputs`，重启重建在 `applyLoadedM
 ### 2.6 渲染
 - **总入口**：`drawFrame`（每帧：消息区 → 输入框 → 状态栏 → 浮层 → toast）
 - **消息区**：`drawMessages`、`messageRowCount`、`recordMdRow`/`recordPlainRow`（**行记录契约**）
-- **消息块**：`drawToolBlockRow`（bash/edit 块）、`drawThoughtHeader`（思考块）、`recordThoughtRow`
+- **消息块**：`drawToolBlockRow`（shell/edit 块）、`drawThoughtHeader`（思考块）、`recordThoughtRow`
 - **输入框**：`drawInput`、`inputCursorScreenPos`（IME 锚点）、`drawInputStatus`
 - **状态栏**：`drawStatusSegment`、`cacheHitPercent`、`contextUsagePercent`
 - **浮层/菜单**：`drawOverlayMenu` + 每个菜单一个 `drawXxxSelect` 与 `drawXxxConfirmDialog`
@@ -157,7 +157,7 @@ loadSessionContent
         └─ 显示 = 全部消息（含被压缩区）+ 摘要行就地渲染（不进历史）
 
 工具行显示语义（两条路径一致，与流式渲染顺序对齐）：
-   assistant 行 → 正文/思考条目；tool 行 → 块（bash/edit）或调用行（+失败行）
+   assistant 行 → 正文/思考条目；tool 行 → 块（shell/edit）或调用行（+失败行）
 ```
 
 ## 4. 改动的连带影响（改前必看）
@@ -173,7 +173,7 @@ loadSessionContent
 | 改 schema（加列/表） | `schema_version` +1、在 `migrations` 表里加一步迁移函数、同步 `migration_min_version`（若放弃最旧版本支持）；旧库迁移走 `migrateIfNeeded`（自动备份 + 逐级升级） |
 | 新增模块 | 在 `main.zig` 末尾聚合块 `_ = @import("xxx.zig")` 登记 |
 | 改压缩显示/文案 | `formatCompactionNotice`（多处共用：手动收尾/间隙收尾/重启加载） |
-| 改 fork/子进程 | `clipboard.zig`、`tools.zig` 的 bash 临时目录与清理 |
+| 改 fork/子进程 | `clipboard.zig`、`tools.zig` 的 shell 临时目录与清理 |
 | 改强调色/视觉 | `busy_accent`（输入框压缩中边框、压缩标题、确认框共用一处常量） |
 
 ## 5. 测试地图

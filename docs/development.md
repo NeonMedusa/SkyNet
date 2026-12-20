@@ -327,7 +327,7 @@ pi 已实现该场景（`session-cwd.ts`）——会话 cwd 不存在时：交�
 
 **背景**：2026-09 对工具集做了一轮"低成本高收益"改进（`edit` 匹配失败给诊断线索、
 `ls` 新增 `depth` 递归参数），并对照调研了 pi / opencode 的工具设计（详见
-`tmp/tool-experience-report.md`，含两家源码取证）。
+`docs/tool-experience-report.md`，含两家源码取证；2026-11 已按当前实现全面复核）。
 
 **待观察：`ls depth` 的实际使用频率**
 
@@ -360,7 +360,7 @@ pi 已实现该场景（`session-cwd.ts`）——会话 cwd 不存在时：交�
 | 项 | 来源 | 说明 |
 |---|---|---|
 | `todo` 工具（跨压缩保留的任务清单） | opencode 有实现 | 需持久化（DB 表 + UI 展示），成本较高，宜单独设计 |
-| `webfetch` / `websearch` | 两家都有 | 当前靠 `bash` 调 firecrawl（环境特有），通用性差 |
+| `websearch` | 两家都有 | 未实现（`webfetch` 已有原生实现：系统 curl 优先 + HTML→Markdown，见 `docs/user-guide.md` 3.15） |
 
 > **工具使用体验问题**（bug / 提示信息 / 诊断不完善 / 绕行记录）另见
 > [`docs/tool-issues.md`](tool-issues.md)——由 AI 在使用中随手记录，人类按需评估改进。
@@ -407,7 +407,7 @@ Claude Code / Cursor / Aider 用 `old_string`/`old_str`，我们用蛇形 `old_t
 
 ### 2.8 终端命令的超时与中断（bash）——已实现（2026-10-17）
 
-bash 工具默认 **5 分钟超时**（模型可传 `timeout_ms` 调大，**不设上限**）；`Ctrl+Q`
+shell 工具默认 **5 分钟超时**（模型可传 `timeout_ms` 调大，**不设上限**）；`Ctrl+Q`
 可中断**执行中的终端命令**（不只是 AI 生成）。实现方式：
 
 - **看门狗线程**（`bashWatchdog`，25ms 轮询）：到点或取消标志置位（worker 在工具

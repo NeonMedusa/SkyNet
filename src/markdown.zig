@@ -149,20 +149,44 @@ pub fn parse(allocator: Allocator, content: []const u8, styles: Styles) ![]Line 
             continue;
         }
 
-        // 表格（以 | 开头且至少两个 |）
-        if (trimmed[0] == '|' and countChar(trimmed, '|') >= 2) {
+        // 表格（GFM §4.10：首尾竖线均可省略；表头与分隔行的单元格数必须相等）
+        if (countChar(trimmed, '|') >= 1) table: {
+            const save = pos;
+            const header_cells = try tableCells(arena, raw);
+            const next_line = readLine(content, &pos) orelse {
+                pos = save;
+                break :table;
+            };
+            const nt = std.mem.trim(u8, next_line, " \t\r");
+            const sep_cells = try tableCells(arena, nt);
+            // 不是表格（例如 | a | b | 后面不是分隔行）：回退成普通段落
+            if (!(nt.len > 0 and isSeparatorCells(sep_cells) and sep_cells.len == header_cells.len)) {
+                pos = save;
+                break :table;
+            }
             var rows: std.ArrayListUnmanaged([]const u8) = .empty;
             try rows.append(arena, raw);
+            try rows.append(arena, next_line);
+            // 表体续读：空行、其他块级结构起点、或不含竖线的行即结束。
+            // 注：“不含竖线即结束”是对 GFM Example 202（无竖线行被吃成单格行）的有意偏离：
+            // 聊天场景里表格后面紧跟段落很常见，吞段落比少认一行更糟。
             while (true) {
-                const save = pos;
-                const next = readLine(content, &pos) orelse break;
-                const nt = std.mem.trim(u8, next, " \t\r");
-                if (nt.len > 0 and nt[0] == '|' and countChar(nt, '|') >= 2) {
-                    try rows.append(arena, next);
-                } else {
-                    pos = save;
+                const save2 = pos;
+                const next2 = readLine(content, &pos) orelse break;
+                const nt2 = std.mem.trim(u8, next2, " \t\r");
+                const stop = nt2.len == 0 or
+                    countChar(nt2, '|') == 0 or
+                    nt2[0] == '>' or
+                    heading(nt2) != null or
+                    listMarker(nt2) != null or
+                    isRule(nt2) or
+                    std.mem.startsWith(u8, nt2, "```") or
+                    std.mem.startsWith(u8, nt2, "~~~");
+                if (stop) {
+                    pos = save2;
                     break;
                 }
+                try rows.append(arena, next2);
             }
             try renderTable(allocator, &items, arena, rows.items, styles);
             continue;
@@ -369,6 +393,38 @@ fn countChar(s: []const u8, c: u8) usize {
     return n;
 }
 
+/// s[idx]（一个 `|`）是否被前导的奇数个反斜杠转义
+fn isEscaped(s: []const u8, idx: usize) bool {
+    var n: usize = 0;
+    var i = idx;
+    while (i > 0 and s[i - 1] == '\\') : (i -= 1) n += 1;
+    return n % 2 == 1;
+}
+
+/// 把一行表格源文本切成单元格文本（GFM §4.10：首尾竖线可省略，`\|` 是转义竖线）。
+/// 切片指向 line 本身（不做复制），`\|` 的还原交给 parseInline；cells 列表本身在 arena 上。
+fn tableCells(arena: Allocator, line: []const u8) ![]const []const u8 {
+    var s = std.mem.trim(u8, line, " \t\r");
+    if (s.len > 0 and s[0] == '|') s = s[1..];
+    if (s.len > 0 and s[s.len - 1] == '|' and !isEscaped(s, s.len - 1)) s = s[0 .. s.len - 1];
+
+    var cells: std.ArrayListUnmanaged([]const u8) = .empty;
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i < s.len) : (i += 1) {
+        if (s[i] == '\\' and i + 1 < s.len) {
+            i += 1; // 被转义的字符不参与切分
+            continue;
+        }
+        if (s[i] == '|') {
+            try cells.append(arena, std.mem.trim(u8, s[start..i], " \t"));
+            start = i + 1;
+        }
+    }
+    try cells.append(arena, std.mem.trim(u8, s[start..], " \t"));
+    return cells.items;
+}
+
 fn isRule(trimmed: []const u8) bool {
     if (trimmed.len < 3) return false;
     const c = trimmed[0];
@@ -438,17 +494,31 @@ const inline_markers = struct {
 };
 
 fn parseInline(allocator: Allocator, runs: *std.ArrayListUnmanaged(Run), text: []const u8, base: Style, styles: Styles) !void {
+    return parseInlineImpl(allocator, runs, text, base, styles, false);
+}
+
+/// unescape_pipe=true 时用于表格单元格：GFM 在行内解析前就把单元格里的 `\|` 还原为 `|`
+/// （Example 200，连代码段/粗体内部也生效）。拆分 run 以免复制，text 仍指向原文。
+fn parseInlineImpl(allocator: Allocator, runs: *std.ArrayListUnmanaged(Run), text: []const u8, base: Style, styles: Styles, unescape_pipe: bool) !void {
     var plain_start: usize = 0;
     var i: usize = 0;
     while (i < text.len) {
         const c = text[i];
+
+        // 反斜杠转义（GFM §2.4）：`\|` `\*` 等 → 字面字符。切开 plain run 跳过反斜杠
+        if (c == '\\' and i + 1 < text.len and isEscapable(text[i + 1])) {
+            try addPlain(allocator, runs, text[plain_start..i], base);
+            plain_start = i + 1; // 被转义的字符本身仍留在 plain 里
+            i += 2;
+            continue;
+        }
 
         // 行内代码
         if (c == '`') {
             if (std.mem.indexOfScalarPos(u8, text, i + 1, '`')) |end| {
                 if (end > i + 1) {
                     try addPlain(allocator, runs, text[plain_start..i], base);
-                    try runs.append(allocator, .{ .text = text[i + 1 .. end], .style = base.merge(styles.inline_code) });
+                    try addStyledText(allocator, runs, text[i + 1 .. end], base.merge(styles.inline_code), unescape_pipe);
                     i = end + 1;
                     plain_start = i;
                     continue;
@@ -465,7 +535,7 @@ fn parseInline(allocator: Allocator, runs: *std.ArrayListUnmanaged(Run), text: [
                     const next_ok = c != '_' or end + 2 >= text.len or !isWordChar(text[end + 2]);
                     if (end > i + 2 and next_ok) {
                         try addPlain(allocator, runs, text[plain_start..i], base);
-                        try runs.append(allocator, .{ .text = text[i + 2 .. end], .style = base.merge(styles.bold) });
+                        try addStyledText(allocator, runs, text[i + 2 .. end], base.merge(styles.bold), unescape_pipe);
                         i = end + 2;
                         plain_start = i;
                         continue;
@@ -482,7 +552,7 @@ fn parseInline(allocator: Allocator, runs: *std.ArrayListUnmanaged(Run), text: [
                     const next_ok = c != '_' or end + 1 >= text.len or !isWordChar(text[end + 1]);
                     if (end > i + 1 and next_ok) {
                         try addPlain(allocator, runs, text[plain_start..i], base);
-                        try runs.append(allocator, .{ .text = text[i + 1 .. end], .style = base.merge(styles.italic) });
+                        try addStyledText(allocator, runs, text[i + 1 .. end], base.merge(styles.italic), unescape_pipe);
                         i = end + 1;
                         plain_start = i;
                         continue;
@@ -497,7 +567,7 @@ fn parseInline(allocator: Allocator, runs: *std.ArrayListUnmanaged(Run), text: [
                 if (mid + 1 < text.len and text[mid + 1] == '(') {
                     if (std.mem.indexOfScalarPos(u8, text, mid + 2, ')')) |end| {
                         try addPlain(allocator, runs, text[plain_start..i], base);
-                        try runs.append(allocator, .{ .text = text[i + 1 .. mid], .style = base.merge(styles.link) });
+                        try addStyledText(allocator, runs, text[i + 1 .. mid], base.merge(styles.link), unescape_pipe);
                         try runs.append(allocator, .{ .text = text[mid + 1 .. end + 1], .style = styles.quote });
                         i = end + 1;
                         plain_start = i;
@@ -517,8 +587,34 @@ fn addPlain(allocator: Allocator, runs: *std.ArrayListUnmanaged(Run), text: []co
     try runs.append(allocator, .{ .text = text, .style = style });
 }
 
+/// 按需把 `\|` 还原成 `|` 后加入 runs（不复制：按转义位置切 run）
+fn addStyledText(allocator: Allocator, runs: *std.ArrayListUnmanaged(Run), text: []const u8, style: Style, unescape_pipe: bool) !void {
+    if (!unescape_pipe) {
+        try addPlain(allocator, runs, text, style);
+        return;
+    }
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i + 1 < text.len) : (i += 1) {
+        if (text[i] == '\\' and text[i + 1] == '|') {
+            try addPlain(allocator, runs, text[start..i], style);
+            start = i + 1;
+            i += 1;
+        }
+    }
+    try addPlain(allocator, runs, text[start..], style);
+}
+
 fn isWordChar(c: u8) bool {
     return (c >= '0' and c <= '9') or (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z');
+}
+
+/// GFM 可转义标点（§2.4）：反斜杠 + 下列字符 → 字面字符
+fn isEscapable(c: u8) bool {
+    return switch (c) {
+        '\\', '`', '*', '_', '{', '}', '[', ']', '(', ')', '#', '+', '-', '.', '!', '|', '<', '>', '~' => true,
+        else => false,
+    };
 }
 
 // ── 表格渲染 ──
@@ -537,16 +633,11 @@ fn renderTable(
     var view_rows: std.ArrayListUnmanaged([]CellView) = .empty;
     var ncols: usize = 0;
     for (rows) |raw| {
-        var s = std.mem.trim(u8, raw, " \t");
-        if (s.len > 0 and s[0] == '|') s = s[1..];
-        if (s.len > 0 and s[s.len - 1] == '|') s = s[0 .. s.len - 1];
-
+        const texts = try tableCells(arena, raw);
         var cells: std.ArrayListUnmanaged(CellView) = .empty;
-        var it = std.mem.splitScalar(u8, s, '|');
-        while (it.next()) |c| {
-            const cell_text = std.mem.trim(u8, c, " \t");
+        for (texts) |cell_text| {
             var runs: std.ArrayListUnmanaged(Run) = .empty;
-            try parseInline(arena, &runs, cell_text, styles.base, styles);
+            try parseInlineImpl(arena, &runs, cell_text, styles.base, styles, true);
             var w: usize = 0;
             for (runs.items) |r| w += stringWidth(r.text);
             try cells.append(arena, .{ .runs = runs.items, .width = w });
@@ -624,6 +715,23 @@ fn buildTable(
     // toOwnedSlice 得到精确长度的切片，避免 free 时 len/capacity 不匹配
     table.* = .{ .ncols = ncols, .natural = natural, .rows = try table_rows.toOwnedSlice(allocator) };
     return table;
+}
+
+/// 分隔行判定（纯文本单元格版本，供表格起始探测用）
+fn isSeparatorCells(cells: []const []const u8) bool {
+    if (cells.len == 0) return false;
+    var has_dash = false;
+    for (cells) |cell| {
+        if (cell.len == 0) return false;
+        for (cell) |ch| {
+            if (ch == '-') {
+                has_dash = true;
+            } else if (ch != ':' and ch != ' ') {
+                return false;
+            }
+        }
+    }
+    return has_dash;
 }
 
 fn isSeparatorRow(cells: []const CellView) bool {
@@ -1185,6 +1293,101 @@ test "表格单元格按词换行（不拆单词）" {
     try checkTableRow(testing.allocator, &drawn.buf, 3, width, "│ one two  │");
     try checkTableRow(testing.allocator, &drawn.buf, 4, width, "│ three    │");
     try checkTableRow(testing.allocator, &drawn.buf, 5, width, "│ four     │");
+}
+
+test "表格：首尾竖线可省略（GFM Example 199）" {
+    const content = "| abc | defghi |\n:-: | -----------:\nbar | baz";
+    const lines = try parse(testing.allocator, content, default_styles);
+    defer free(testing.allocator, lines);
+
+    try testing.expectEqual(@as(usize, 1), lines.len);
+    try testing.expectEqual(LineKind.table, lines[0].kind);
+
+    const width: u16 = 40;
+    var drawn = try drawTableRows(testing.allocator, &lines[0], width);
+    defer drawn.buf.deinit();
+    try testing.expectEqual(@as(usize, 5), drawn.rows);
+    try checkTableRow(testing.allocator, &drawn.buf, 0, width, "┌─────┬────────┐");
+    try checkTableRow(testing.allocator, &drawn.buf, 1, width, "│ abc │ defghi │");
+    try checkTableRow(testing.allocator, &drawn.buf, 3, width, "│ bar │ baz    │");
+}
+
+test "表格：表头也不带首尾竖线" {
+    const content = "a | b\n--- | ---\nc | d";
+    const lines = try parse(testing.allocator, content, default_styles);
+    defer free(testing.allocator, lines);
+
+    try testing.expectEqual(@as(usize, 1), lines.len);
+    try testing.expectEqual(LineKind.table, lines[0].kind);
+
+    const width: u16 = 40;
+    var drawn = try drawTableRows(testing.allocator, &lines[0], width);
+    defer drawn.buf.deinit();
+    try testing.expectEqual(@as(usize, 5), drawn.rows);
+    try checkTableRow(testing.allocator, &drawn.buf, 0, width, "┌───┬───┐");
+    try checkTableRow(testing.allocator, &drawn.buf, 1, width, "│ a │ b │");
+    try checkTableRow(testing.allocator, &drawn.buf, 3, width, "│ c │ d │");
+}
+
+test "表格：表头带竖线、表体省略行首竖线" {
+    const content = "| 位置 | 删了什么 | 为什么 |\n|---|---|---|\n`main.zig` | `readFontChoice()` 空壳 | 已废弃";
+    const lines = try parse(testing.allocator, content, default_styles);
+    defer free(testing.allocator, lines);
+
+    try testing.expectEqual(@as(usize, 1), lines.len);
+    try testing.expectEqual(LineKind.table, lines[0].kind);
+
+    const width: u16 = 80;
+    const rows = rowCount(&lines[0], width);
+    try testing.expectEqual(@as(usize, 5), rows);
+}
+
+test "表格：表头与分隔行列数不等则不算表格（GFM Example 203）" {
+    const content = "| abc | def |\n| --- |\n| bar |";
+    const lines = try parse(testing.allocator, content, default_styles);
+    defer free(testing.allocator, lines);
+
+    try testing.expectEqual(@as(usize, 3), lines.len);
+    for (lines) |l| try testing.expect(l.kind != .table);
+}
+
+test "表格：单元格内 \\| 转义（GFM Example 200）" {
+    const content = "| f\\|oo |\n|---|\n| b `\\|` az |";
+    const lines = try parse(testing.allocator, content, default_styles);
+    defer free(testing.allocator, lines);
+
+    try testing.expectEqual(@as(usize, 1), lines.len);
+    try testing.expectEqual(LineKind.table, lines[0].kind);
+
+    const width: u16 = 40;
+    var drawn = try drawTableRows(testing.allocator, &lines[0], width);
+    defer drawn.buf.deinit();
+    try testing.expectEqual(@as(usize, 5), drawn.rows);
+    try checkTableRow(testing.allocator, &drawn.buf, 0, width, "┌────────┐");
+    try checkTableRow(testing.allocator, &drawn.buf, 1, width, "│ f|oo   │");
+    try checkTableRow(testing.allocator, &drawn.buf, 3, width, "│ b | az │");
+}
+
+test "表格：遇到块级结构即结束（GFM Example 201）" {
+    const content = "| abc | def |\n| --- | --- |\n| bar | baz |\n> quote";
+    const lines = try parse(testing.allocator, content, default_styles);
+    defer free(testing.allocator, lines);
+
+    try testing.expectEqual(@as(usize, 2), lines.len);
+    try testing.expectEqual(LineKind.table, lines[0].kind);
+    try testing.expectEqualStrings("│ ", lines[1].runs[0].text);
+    try testing.expectEqualStrings("quote", lines[1].runs[1].text);
+}
+
+test "表格：表体不含竖线的行结束表格（有意偏离 Example 202）" {
+    const content = "| abc | def |\n| --- | --- |\nbar";
+    const lines = try parse(testing.allocator, content, default_styles);
+    defer free(testing.allocator, lines);
+
+    try testing.expectEqual(@as(usize, 2), lines.len);
+    try testing.expectEqual(LineKind.table, lines[0].kind);
+    try testing.expect(lines[1].kind != .table);
+    try testing.expectEqualStrings("bar", lines[1].runs[0].text);
 }
 
 test "换行计数按显示宽度" {

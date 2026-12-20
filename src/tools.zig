@@ -18,9 +18,9 @@ pub const ToolDef = struct {
 pub const tool_defs = [_]ToolDef{
     .{
         .name = "read",
-        .description = "Read the contents of a file. Output is truncated to 2000 lines or 50KB (whichever is hit first). Each line is prefixed with its absolute line number as \"N: text\" (1-indexed); the number prefix is not part of the file content, so do not include it when matching text for edit. Use offset/limit for large files.",
+        .description = "Read the contents of a file. Output is truncated to 2000 lines or 50KB (whichever is hit first). Each line is prefixed with its absolute line number as \"N: text\" (1-indexed); the number prefix is not part of the file content, so do not include it when matching text for edit. Pass ranges=[{offset,limit},...] to read one or several windows of the file in a single call (in order; a blank line separates windows; omit ranges to read from the start). Top-level offset/limit are accepted as a compatibility form for a single window.",
         .parameters =
-        \\{"type":"object","properties":{"path":{"type":"string","description":"Path to the file to read (relative or absolute)"},"offset":{"type":"integer","description":"Line number to start reading from (1-indexed)"},"limit":{"type":"integer","description":"Maximum number of lines to read"}},"required":["path"]}
+        \\{"type":"object","properties":{"path":{"type":"string","description":"Path to the file to read (relative or absolute)"},"ranges":{"type":"array","description":"One or more windows to read from the file, in the given order (omit for the whole file from the start). Total output is capped at 2000 lines / 50KB.","items":{"type":"object","properties":{"offset":{"type":"integer","description":"Line number to start reading from (1-indexed)"},"limit":{"type":"integer","description":"Maximum number of lines in this window"}}}}},"required":["path"]}
         ,
     },
     .{
@@ -32,13 +32,13 @@ pub const tool_defs = [_]ToolDef{
     },
     .{
         .name = "edit",
-        .description = "Edit a single file using text replacement. Provide one or more edits in edits[]: each old_text must be unique in the ORIGINAL file and entries must not overlap. old_text is matched against the original file, not incrementally. Minor formatting differences (trailing/extra whitespace, indentation, backslash escaping) are tolerated automatically; the response notes when that happened. Still give enough context to be unambiguous, and extend old_text to the whole token/line you mean to change (a partial-token match that would split an identifier is refused). Prefer one call with several entries over several edit calls. Use write to create new files or fully rewrite a file.",
+        .description = "Edit a single file using text replacement. Provide one or more edits in edits[]: each old_text must be unique in the ORIGINAL file and entries must not overlap; set replace_all=true on an entry to replace every standalone occurrence instead (use it when the change should apply everywhere, e.g. renaming a variable). replace_all skips occurrences embedded in longer identifiers and reports them, so `foo` renames do not corrupt `foobar`. old_text is matched against the original file, not incrementally. Minor formatting differences (trailing/extra whitespace, indentation, backslash escaping) are tolerated automatically; the response notes when that happened. Still give enough context to be unambiguous, and extend old_text to the whole token/line you mean to change (a partial-token match that would split an identifier is refused). Prefer one call with several entries over several edit calls. Use write to create new files or fully rewrite a file.",
         .parameters =
-        \\{"type":"object","properties":{"path":{"type":"string","description":"Path to the file to edit (relative or absolute)"},"edits":{"type":"array","description":"One or more targeted replacements. Each old_text is matched against the original file, not incrementally; entries must be unique and must not overlap. Keep old_text as small as possible while still unique, but cover the whole token/line you intend to change.","items":{"type":"object","properties":{"old_text":{"type":"string","description":"Text to replace (must be unique in the original file; minor whitespace/escaping differences are tolerated)"},"new_text":{"type":"string","description":"Replacement text for this entry"}},"required":["old_text","new_text"]}}},"required":["path","edits"]}
+        \\{"type":"object","properties":{"path":{"type":"string","description":"Path to the file to edit (relative or absolute)"},"edits":{"type":"array","description":"One or more targeted replacements. Each old_text is matched against the original file, not incrementally; entries must be unique and must not overlap. Keep old_text as small as possible while still unique, but cover the whole token/line you intend to change.","items":{"type":"object","properties":{"old_text":{"type":"string","description":"Text to replace (must be unique in the original file when replace_all is false; minor whitespace/escaping differences are tolerated)"},"new_text":{"type":"string","description":"Replacement text for this entry"},"replace_all":{"type":"boolean","description":"Replace every standalone occurrence of old_text (default false: old_text must be unique). Use when the change should apply everywhere, e.g. renaming a variable/identifier. Occurrences embedded in longer identifiers are skipped and reported; matches are exact (the whitespace-tolerant fallback only applies to single-match edits)."}},"required":["old_text","new_text"]}}},"required":["path","edits"]}
         ,
     },
     .{
-        .name = "bash",
+        .name = "shell",
         .description = "Execute a shell command in the session working directory and return its output. Each invocation runs in a fresh shell: `cd` inside a command only affects that single call (use the cd tool for persistent changes). On Windows this runs PowerShell (pwsh); on other platforms it runs sh. Output is truncated to the last 2000 lines or 50KB. Commands time out after 5 minutes by default; pass timeout_ms (milliseconds) to raise the limit for long-running commands. Network-restricted environments: if a command fails to reach the network (DNS poisoning / connection timeout), retry with use_proxy=true, which injects the proxy configured in Settings for this call only.",
         .parameters =
         \\{"type":"object","properties":{"command":{"type":"string","description":"Shell command to execute"},"timeout_ms":{"type":"integer","description":"Optional timeout in milliseconds (default 300000 = 5 minutes; raise it for long-running commands, no upper limit)"},"use_proxy":{"type":"boolean","description":"Inject the user-configured proxy into the command environment for this call only (default false)"}},"required":["command"]}
@@ -46,13 +46,13 @@ pub const tool_defs = [_]ToolDef{
     },
     .{
         .name = "grep",
-        .description = "Search file contents for a pattern (regular expression by default; literal string when literal=true). Output is capped at limit matches (default 100) and 50KB.",
+        .description = "Search file contents for a pattern (regular expression by default; literal string when literal=true). To match several keywords in one call, use regex alternation, e.g. `foo|bar|baz`. Each file is printed as a `path:` header followed by `  Line N: text` for matches (`  Line N- text` for context lines). Use before=3 and/or after=5 to include lines around each match instead of a follow-up read (context=N is accepted as a symmetric shorthand for before=after=N); use read (ranges=[{offset,limit}]) when you need a bigger window around a hit. Output is capped at limit matches (default 100) and 50KB.",
         .parameters =
-        \\{"type":"object","properties":{"pattern":{"type":"string","description":"Search pattern (regular expression)"},"path":{"type":"string","description":"File or directory to search (default: current directory)"},"glob":{"type":"string","description":"Filter files by glob pattern, e.g. '*.zig' or 'src/**/*.zig'"},"context":{"type":"integer","description":"Number of context lines before/after each match (default 0)"},"limit":{"type":"integer","description":"Maximum number of matches (default 100)"},"ignore_case":{"type":"boolean","description":"Case-insensitive matching (default false)"},"literal":{"type":"boolean","description":"Treat pattern as a literal string instead of a regular expression"}},"required":["pattern"]}
+        \\{"type":"object","properties":{"pattern":{"type":"string","description":"Search pattern (regular expression)"},"path":{"type":"string","description":"File or directory to search (default: current directory)"},"glob":{"type":"string","description":"Filter files by glob pattern, e.g. '*.zig' or 'src/**/*.zig'"},"before":{"type":"integer","description":"Lines of context to show before each match (default 0). Not clamped; total output is still capped at 2000 lines / 50KB."},"after":{"type":"integer","description":"Lines of context to show after each match (default 0). Not clamped; total output is still capped at 2000 lines / 50KB."},"limit":{"type":"integer","description":"Maximum number of matches (default 100)"},"ignore_case":{"type":"boolean","description":"Case-insensitive matching (default false)"},"literal":{"type":"boolean","description":"Treat pattern as a literal string instead of a regular expression"}},"required":["pattern"]}
         ,
     },
     .{
-        .name = "find",
+        .name = "glob",
         .description = "Find files by glob pattern, e.g. '*.zig', '**/*.json' or 'src/**/*.zig'. Returns paths relative to the search directory, one per line. Output is capped at limit results (default 1000) and 50KB.",
         .parameters =
         \\{"type":"object","properties":{"pattern":{"type":"string","description":"Glob pattern to match files"},"path":{"type":"string","description":"Directory to search (default: current directory)"},"limit":{"type":"integer","description":"Maximum number of results (default 1000)"}},"required":["pattern"]}
@@ -207,7 +207,30 @@ fn numberLines(allocator: Allocator, data: []const u8, line_start: usize) error{
     return out.toOwnedSlice(allocator);
 }
 
-/// 头部截断：保留前面的完整行，超出部分丢弃。
+/// 取 [start_line, start_line+max_lines) 行的带行号文本（绝对行号，从 start_line+1 起）。
+fn numberedWindow(allocator: Allocator, data: []const u8, start_line: usize, max_lines: usize) error{OutOfMemory}![]u8 {
+    var pos: usize = 0;
+    var skipped: usize = 0;
+    while (skipped < start_line and pos < data.len) : (skipped += 1) {
+        pos = (std.mem.indexOfScalarPos(u8, data, pos, '\n') orelse data.len - 1) + 1;
+    }
+    const sliced = data[@min(pos, data.len)..];
+    const numbered = try numberLines(allocator, sliced, start_line + 1);
+    defer allocator.free(numbered);
+    var end: usize = 0;
+    var lines: usize = 0;
+    var i: usize = 0;
+    while (i <= numbered.len) {
+        const nl = std.mem.indexOfScalarPos(u8, numbered, i, '\n');
+        const line_end = nl orelse numbered.len;
+        if (lines >= max_lines) break;
+        end = line_end;
+        lines += 1;
+        if (nl == null) break;
+        i = line_end + 1;
+    }
+    return allocator.dupe(u8, numbered[0..end]);
+}
 /// line_base 为 data 第一行在文件中的绝对行号（1 起）。
 fn capHead(allocator: Allocator, data: []const u8, max_lines: usize, max_bytes: usize, line_base: usize) error{OutOfMemory}!Cap {
     const total = countLines(data);
@@ -358,9 +381,10 @@ pub fn executeWithEnv(
     if (std.mem.eql(u8, name, "read")) return toolRead(allocator, io, cwd, args_json);
     if (std.mem.eql(u8, name, "write")) return toolWrite(allocator, io, cwd, args_json);
     if (std.mem.eql(u8, name, "edit")) return toolEdit(allocator, io, cwd, args_json);
-    if (std.mem.eql(u8, name, "bash")) return toolBash(allocator, io, cwd, args_json, proxy_env);
+    // 别名：旧名 bash/find 继续可用（历史会话里的 tool_call 名字是旧名）
+    if (std.mem.eql(u8, name, "shell") or std.mem.eql(u8, name, "bash")) return toolBash(allocator, io, cwd, args_json, proxy_env);
     if (std.mem.eql(u8, name, "grep")) return toolGrep(allocator, io, cwd, args_json);
-    if (std.mem.eql(u8, name, "find")) return toolFind(allocator, io, cwd, args_json);
+    if (std.mem.eql(u8, name, "glob") or std.mem.eql(u8, name, "find")) return toolFind(allocator, io, cwd, args_json);
     if (std.mem.eql(u8, name, "ls")) return toolLs(allocator, io, cwd, args_json);
     if (std.mem.eql(u8, name, "webfetch")) return toolWebfetch(allocator, io, args_json, proxy_env);
     return fail(allocator, "Unknown tool: {s}", .{name});
@@ -414,11 +438,11 @@ fn toolWebfetch(allocator: Allocator, io: Io, args_json: []const u8, proxy_env: 
             if (proxy_env.allow_insecure) {
                 used_insecure = true;
                 break :blk web.fetch(allocator, io, args.url, format, timeout_s * 1000, &http_status, environ_map, true) catch |err2|
-                    return webfetchFail(allocator, args.url, http_status, err2);
+                    return webfetchFail(allocator, args.url, http_status, err2, args.use_proxy, proxy_env);
             }
             return fail(allocator, "webfetch {s}: TLS 证书不受信（{s}），可能被抓包/劫持。如确需继续：请用户在设置页开启「允许抓取证书无效站点」后重试；在此之前不要重试同一地址。", .{ args.url, @errorName(err) });
         }
-        return webfetchFail(allocator, args.url, http_status, err);
+        return webfetchFail(allocator, args.url, http_status, err, args.use_proxy, proxy_env);
     };
     defer allocator.free(fetched.content_type);
     defer allocator.free(fetched.body);
@@ -590,14 +614,29 @@ fn webfetchSavedStub(
         try awPrint(w, "outline (from h1-h3, {d} headings):\n", .{outline.count});
         try awAll(w, outline.text);
     }
-    try awAll(w, "hint: use read(offset/limit) or grep to consume this file.");
+    try awAll(w, "hint: use read (ranges=[{offset,limit}]) or grep to consume this file.");
     return aw.toOwnedSlice();
 }
 
-/// webfetch 失败的统一文案（HTTP 状态 / 语义错误 + 错误名）
-fn webfetchFail(allocator: Allocator, url: []const u8, http_status: u16, err: anyerror) error{OutOfMemory}!Result {
+/// webfetch 失败的统一文案（HTTP 状态 / 语义错误 + 错误名 + 按代理配置状态分级的下一步提示）
+fn webfetchFail(allocator: Allocator, url: []const u8, http_status: u16, err: anyerror, use_proxy: bool, proxy_env: NetEnv) error{OutOfMemory}!Result {
     if (err == error.HttpStatus) return fail(allocator, "webfetch {s}: HTTP {d}", .{ url, http_status });
-    return fail(allocator, "webfetch {s}: {s} ({s})", .{ url, webErrorText(err), @errorName(err) });
+    const hint = webfetchNetHint(err, use_proxy, proxy_env.allow_tools, proxy_env.with_proxy != null);
+    if (hint.len == 0) return fail(allocator, "webfetch {s}: {s} ({s})", .{ url, webErrorText(err), @errorName(err) });
+    return fail(allocator, "webfetch {s}: {s} ({s}). {s}", .{ url, webErrorText(err), @errorName(err), hint });
+}
+
+/// 网络类失败（DNS/连接/超时/TLS 握手）时给 AI 的下一步建议；非网络错误返回空。
+/// 按当前配置状态分级：直连失败→（已允许且已配置）建议 use_proxy=true；未允许/未配置→告知用户；
+/// 已走代理仍失败→建议改直连。
+fn webfetchNetHint(err: anyerror, use_proxy: bool, allow_tools: bool, has_proxy: bool) []const u8 {
+    const net_like = err == error.DnsFailed or err == error.ConnectionFailed or
+        err == error.Timeout or err == error.TlsHandshakeFailed or err == error.NetworkError;
+    if (!net_like) return "";
+    if (use_proxy) return "Try use_proxy=false to fetch directly in case the proxy is the problem.";
+    if (!allow_tools) return "A proxy could help, but tools are not allowed to use it (Settings: 网络代理 → 允许 AI 使用代理). Tell the user; do not edit config.";
+    if (!has_proxy) return "No proxy is configured (Settings: 网络代理). Tell the user; do not guess an address.";
+    return "This looks like a network/blocking issue: retry the same URL with use_proxy=true to go through the user-configured proxy.";
 }
 
 fn webErrorText(err: anyerror) []const u8 {
@@ -621,16 +660,40 @@ fn webErrorText(err: anyerror) []const u8 {
 
 // ── read ──
 
-const ReadArgs = struct {
-    path: []const u8 = "",
+const ReadRange = struct {
     offset: i64 = 0,
     limit: i64 = 0,
 };
 
+const ReadArgs = struct {
+    path: []const u8 = "",
+    offset: i64 = 0,
+    limit: i64 = 0,
+    ranges: []const ReadRange = &.{},
+};
+
+/// 容错：ranges 传成单个对象（而非数组）也能解析（与 edit 的 prepareEditArgs 对称）。
+fn prepareReadArgs(allocator: Allocator, args_json: []const u8) ?ReadArgs {
+    if (parseArgs(ReadArgs, allocator, args_json)) |a| return a;
+    const Loose = struct {
+        path: []const u8 = "",
+        offset: i64 = 0,
+        limit: i64 = 0,
+        ranges: ?ReadRange = null,
+    };
+    const loose = parseArgs(Loose, allocator, args_json) orelse return null;
+    if (loose.ranges) |r| {
+        const list = allocator.alloc(ReadRange, 1) catch return null;
+        list[0] = r;
+        return .{ .path = loose.path, .offset = loose.offset, .limit = loose.limit, .ranges = list };
+    }
+    return .{ .path = loose.path, .offset = loose.offset, .limit = loose.limit };
+}
+
 fn toolRead(allocator: Allocator, io: Io, cwd: []const u8, args_json: []const u8) error{OutOfMemory}!Result {
     var args_arena = std.heap.ArenaAllocator.init(allocator);
     defer args_arena.deinit();
-    const args = parseArgs(ReadArgs, args_arena.allocator(), args_json) orelse
+    const args = prepareReadArgs(args_arena.allocator(), args_json) orelse
         return fail(allocator, "Invalid arguments JSON for read", .{});
     if (args.path.len == 0) return fail(allocator, "Missing required parameter: path", .{});
 
@@ -649,7 +712,7 @@ fn toolRead(allocator: Allocator, io: Io, cwd: []const u8, args_json: []const u8
 
     // 二进制文件：输出乱码只会浪费 token，直接说明并用 bash 兜底（与 grep 的 isBinary 一致）
     if (isBinary(data)) {
-        return ok(allocator, "File appears to be binary ({d} bytes): {s}. Use bash (e.g. Get-Content/xxd) if you need its raw content.", .{ data.len, args.path });
+        return ok(allocator, "File appears to be binary ({d} bytes): {s}. Use the shell tool (e.g. Get-Content / xxd) if you need its raw content.", .{ data.len, args.path });
     }
     // 空文件：显式说明，避免与"读取失败"混淆
     if (data.len == 0) {
@@ -657,6 +720,52 @@ fn toolRead(allocator: Allocator, io: Io, cwd: []const u8, args_json: []const u8
     }
 
     const total_lines = countLines(data);
+
+    // 多窗口模式（ranges）：一次调用读多个行段（offset/limit 仅为旧的单窗口形态保留）
+    if (args.ranges.len > 0) {
+        var out = std.ArrayListUnmanaged(u8).empty;
+        errdefer out.deinit(allocator);
+        var first = true;
+        var truncated = false;
+        var out_lines: usize = 0;
+        for (args.ranges) |r| {
+            if (!first) try out.append(allocator, '\n');
+            first = false;
+            const r_start: usize = if (r.offset > 1) @intCast(r.offset - 1) else 0;
+            if (r_start >= total_lines) {
+                const note = try std.fmt.allocPrint(allocator, "[range offset {d} is beyond end of file ({d} lines total)]", .{ r.offset, total_lines });
+                defer allocator.free(note);
+                try out.appendSlice(allocator, note);
+                try out.append(allocator, '\n');
+                continue;
+            }
+            const r_max_lines: usize = if (r.limit > 0) @intCast(r.limit) else cap_lines;
+            const win = try numberedWindow(allocator, data, r_start, r_max_lines);
+            defer allocator.free(win);
+            const win_lines = countLines(win);
+            if (out_lines + win_lines > cap_lines or out.items.len + win.len > cap_bytes) {
+                if (out.items.len == 0 and win.len > 0) {
+                    const cut = utf8Boundary(win, @min(cap_bytes, win.len));
+                    try out.appendSlice(allocator, win[0..cut]);
+                }
+                truncated = true;
+                break;
+            }
+            try out.appendSlice(allocator, win);
+            if (out.items.len > 0 and out.items[out.items.len - 1] != '\n') try out.append(allocator, '\n');
+            // limit 截断且有后续行时，附一行续读提示（与单窗口路径的 notice 语义一致）
+            const shown_end = r_start + win_lines;
+            if (r.limit > 0 and shown_end < total_lines) {
+                const more = try std.fmt.allocPrint(allocator, "[Showing lines {d}-{d} of {d}. Use offset={d} to continue.]\n", .{ r_start + 1, shown_end, total_lines, shown_end + 1 });
+                defer allocator.free(more);
+                try out.appendSlice(allocator, more);
+            }
+            out_lines += win_lines;
+        }
+        if (truncated) try out.appendSlice(allocator, "\n[Output truncated: ranges exceed the 2000 lines / 50KB budget. Use fewer or narrower ranges.]\n");
+        return .{ .content = try out.toOwnedSlice(allocator), .is_error = false };
+    }
+
     const start_line: usize = if (args.offset > 1) @intCast(args.offset - 1) else 0;
     if (start_line >= total_lines and total_lines > 0) {
         return fail(allocator, "Offset {d} is beyond end of file ({d} lines total)", .{ args.offset, total_lines });
@@ -1031,6 +1140,8 @@ fn toolWrite(allocator: Allocator, io: Io, cwd: []const u8, args_json: []const u
 const EditItem = struct {
     old_text: []const u8 = "",
     new_text: []const u8 = "",
+    /// 为 true 时替换**所有**出现位置（默认 false：old_text 必须唯一）
+    replace_all: bool = false,
 };
 
 /// edit 工具参数。schema 只暴露 path + edits[]（仿 pi：统一一种写法，
@@ -1300,6 +1411,102 @@ fn isDisproportionate(search_len: usize, old_len: usize) bool {
     return search_len >= old_len * 4 and search_len >= old_len + 500;
 }
 
+/// 向成功消息追加一条 replace_all 统计（首次带前缀，条目间逗号分隔；调用方最后补右括号）。
+/// 只在真的用到 replace_all 时才分配，普通 edit 零额外分配。
+fn noteReplaceAll(
+    allocator: Allocator,
+    note: *std.ArrayListUnmanaged(u8),
+    idx: usize,
+    count: usize,
+    skip: SkippedEmbedded,
+    data: []const u8,
+    total: *usize,
+    entries: *usize,
+) error{OutOfMemory}!void {
+    total.* += count;
+    entries.* += 1;
+    if (note.items.len == 0) {
+        try note.appendSlice(allocator, " (replace_all: ");
+    } else {
+        try note.appendSlice(allocator, ", ");
+    }
+    const part = try std.fmt.allocPrint(allocator, "edits[{d}] -> {d} occurrence{s}", .{ idx, count, if (count == 1) "" else "s" });
+    defer allocator.free(part);
+    try note.appendSlice(allocator, part);
+    if (skip.count > 0) {
+        const head = try std.fmt.allocPrint(allocator, " (skipped {d} embedded: ", .{skip.count});
+        defer allocator.free(head);
+        try note.appendSlice(allocator, head);
+        try appendSkipExamples(allocator, note, skip, data);
+        try note.appendSlice(allocator, ")");
+    }
+}
+
+/// 单个 replace_all 编辑的“跳过项”提示句（带可执行建议）
+fn noteSkipHint(allocator: Allocator, out: *std.ArrayListUnmanaged(u8), skip: SkippedEmbedded, data: []const u8) error{OutOfMemory}!void {
+    const head = try std.fmt.allocPrint(allocator, " Skipped {d} embedded occurrence{s} (", .{ skip.count, if (skip.count == 1) "" else "s" });
+    defer allocator.free(head);
+    try out.appendSlice(allocator, head);
+    try appendSkipExamples(allocator, out, skip, data);
+    if (skip.count == 1) {
+        try out.appendSlice(allocator, "); use its full text as old_text if you meant it.");
+    } else {
+        try out.appendSlice(allocator, "); use their full text as old_text if you meant them.");
+    }
+}
+
+/// replace_all 中被跳过（落在更长标识符内部）的匹配：总数 + 最多 3 个真实示例
+const SkippedEmbedded = struct {
+    const max_examples = 3;
+    const max_snippet = 40;
+    count: usize = 0,
+    len: usize = 0,
+    items: [max_examples]SkippedExample = undefined,
+};
+
+const SkippedExample = struct { start: usize, len: usize, line: usize };
+
+/// 记录一个被跳过的匹配（向上向下扩到完整标识符作为示例，去重，上限 3 个）
+fn noteEmbedded(skip: *SkippedEmbedded, data: []const u8, at: usize, old_len: usize) void {
+    skip.count += 1;
+    var s = at;
+    var e = at + old_len;
+    while (s > 0 and isIdentChar(data[s - 1])) s -= 1;
+    while (e < data.len and isIdentChar(data[e])) e += 1;
+    // 示例长度封顶（保留匹配附近的上下文），避免长标识符刷屏
+    if (e - s > SkippedEmbedded.max_snippet) {
+        var ns = at;
+        var ne = at + old_len;
+        var room = SkippedEmbedded.max_snippet - (ne - ns);
+        while (room > 0 and ns > s) : (room -= 1) ns -= 1;
+        room = SkippedEmbedded.max_snippet - (ne - ns);
+        while (room > 0 and ne < e) : (room -= 1) ne += 1;
+        s = ns;
+        e = ne;
+    }
+    if (skip.len >= SkippedEmbedded.max_examples) return;
+    for (skip.items[0..skip.len]) |ex| {
+        if (ex.start == s and ex.len == e - s) return; // 同一个标识符不重复展示
+    }
+    // lineNoAt 是 O(文件长度)：只在真的要存示例时算（≤3 次），避免大量嵌入匹配时 O(n²)
+    skip.items[skip.len] = .{ .start = s, .len = e - s, .line = lineNoAt(data, at) };
+    skip.len += 1;
+}
+
+fn appendSkipExamples(allocator: Allocator, out: *std.ArrayListUnmanaged(u8), skip: SkippedEmbedded, data: []const u8) error{OutOfMemory}!void {
+    for (skip.items[0..skip.len], 0..) |ex, k| {
+        if (k > 0) try out.appendSlice(allocator, ", ");
+        const part = try std.fmt.allocPrint(allocator, "`{s}` line {d}", .{ data[ex.start .. ex.start + ex.len], ex.line });
+        defer allocator.free(part);
+        try out.appendSlice(allocator, part);
+    }
+    if (skip.count > skip.len) {
+        const more = try std.fmt.allocPrint(allocator, ", and {d} more", .{skip.count - skip.len});
+        defer allocator.free(more);
+        try out.appendSlice(allocator, more);
+    }
+}
+
 /// 多处编辑（edits[]）：每个 old_text 匹配**原始文件**，互不重叠，一次写回。
 /// 语义（仿 pi）：全部匹配成功才应用（全有或全无）；任一不匹配/不唯一/重叠即报错。
 fn toolEditMulti(
@@ -1331,6 +1538,15 @@ fn toolEditMulti(
     var loose_levels = std.ArrayListUnmanaged(u8).empty;
     defer loose_levels.deinit(allocator);
 
+    // replace_all 数量提示：只在真的用到 replace_all 时按需追写（普通 edit 零分配零输出）
+    var replace_note: std.ArrayListUnmanaged(u8) = .empty;
+    defer replace_note.deinit(allocator);
+    var replaced_total: usize = 0;
+    var replaced_entries: usize = 0;
+    // 单条 replace_all 编辑的跳过项提示（仅这时使用，其余情况零分配）
+    var single_skip_hint: std.ArrayListUnmanaged(u8) = .empty;
+    defer single_skip_hint.deinit(allocator);
+
     for (edits, 0..) |item, i| {
         if (item.old_text.len == 0) {
             return fail(allocator, "edits[{d}].old_text must not be empty.", .{i});
@@ -1353,8 +1569,37 @@ fn toolEditMulti(
             }
         }
 
+        // replace_all：只替换“独立出现”；嵌入更长标识符的匹配跳过并在消息里报告
+        if (item.replace_all and occurrences > 0) {
+            var skip: SkippedEmbedded = .{};
+            var clean: usize = 0;
+            var search_at: usize = 0;
+            while (std.mem.indexOfPos(u8, data, search_at, old_text)) |at| {
+                if (boundarySplitsIdentifier(data, at, old_text.len, new_text)) {
+                    noteEmbedded(&skip, data, at, old_text.len);
+                } else {
+                    try applied.append(allocator, .{ .start = at, .old_len = old_text.len, .new_text = new_text, .idx = i });
+                    clean += 1;
+                }
+                search_at = at + old_text.len;
+            }
+            if (clean == 0) {
+                // 全部嵌在更长标识符里：什么都没改 → 失败（引导改用完整标识符）
+                var ex = std.ArrayListUnmanaged(u8).empty;
+                defer ex.deinit(allocator);
+                try appendSkipExamples(allocator, &ex, skip, data);
+                const first = skip.items[0];
+                const sits = if (skip.count == 1) "but it sits inside a longer identifier" else "but all of them sit inside longer identifiers";
+                return fail(allocator, "edits[{d}]: replace_all found {d} occurrence{s} of `{s}` in {s}, {s} ({s}). Nothing was changed. Use the full identifier (e.g. `{s}`) as old_text.", .{ i, skip.count, if (skip.count == 1) "" else "s", old_text, path, sits, ex.items, data[first.start .. first.start + first.len] });
+            }
+            try loose_levels.append(allocator, 0);
+            try noteReplaceAll(allocator, &replace_note, i, clean, skip, data, &replaced_total, &replaced_entries);
+            if (edits.len == 1 and skip.count > 0) try noteSkipHint(allocator, &single_skip_hint, skip, data);
+            continue;
+        }
+
         if (occurrences == 1) {
-            // 精确命中（唯一）：仍要过"边界切开标识符"检查——
+            // 非 replace_all 的唯一精确命中：仍要过"边界切开标识符"检查——
             // 子串语义下 "value INT" 能命中 "value INTEGER"，会把残留粘成新标识符。
             const at = std.mem.indexOf(u8, data, old_text).?;
             if (boundarySplitsIdentifier(data, at, old_text.len, new_text)) {
@@ -1365,7 +1610,7 @@ fn toolEditMulti(
             continue;
         }
         if (occurrences > 1) {
-            return fail(allocator, "edits[{d}]: found {d} occurrences of the text in {s}. It must be unique — add surrounding context.", .{ i, occurrences, path });
+            return fail(allocator, "edits[{d}]: found {d} occurrences of the text in {s}. It must be unique — add surrounding context, or set replace_all=true on this entry to replace every occurrence.", .{ i, occurrences, path });
         }
 
         // 精确失败 → 分级放宽（每级要求唯一命中）
@@ -1378,6 +1623,7 @@ fn toolEditMulti(
             }
             try applied.append(allocator, .{ .start = m.start, .old_len = m.len, .new_text = new_text, .idx = i });
             try loose_levels.append(allocator, m.level);
+            if (item.replace_all) try noteReplaceAll(allocator, &replace_note, i, 1, .{}, data, &replaced_total, &replaced_entries);
             continue;
         }
 
@@ -1448,8 +1694,19 @@ fn toolEditMulti(
         }
         if (loose_note.items.len > 0) try loose_note.appendSlice(allocator, ")");
     }
+    // 收尾：replace_all 统计的右括号
+    if (replace_note.items.len > 0) try replace_note.appendSlice(allocator, ")");
+
+    // 单条 replace_all 编辑：直接报总共替换了多少处（更贴近模型的心里预期）
+    if (edits.len == 1 and replaced_entries == 1) {
+        return .{
+            .content = try std.fmt.allocPrint(allocator, "Successfully replaced {d} occurrence{s} in {s}.{s}{s}", .{ replaced_total, if (replaced_total == 1) "" else "s", path, loose_note.items, single_skip_hint.items }),
+            .is_error = false,
+            .display = display,
+        };
+    }
     return .{
-        .content = try std.fmt.allocPrint(allocator, "Successfully applied {d} edit{s} in {s}.{s}", .{ edits.len, if (edits.len == 1) "" else "s", path, loose_note.items }),
+        .content = try std.fmt.allocPrint(allocator, "Successfully applied {d} edit{s} in {s}.{s}{s}", .{ edits.len, if (edits.len == 1) "" else "s", path, loose_note.items, replace_note.items }),
         .is_error = false,
         .display = display,
     };
@@ -2263,6 +2520,10 @@ const GrepArgs = struct {
     pattern: []const u8 = "",
     path: []const u8 = "",
     glob: []const u8 = "",
+    /// 每条命中前后各看几行（before/after 非零时优先）
+    before: i64 = 0,
+    after: i64 = 0,
+    /// 对称简写（兼容旧写法：before=after=context）
     context: i64 = 0,
     limit: i64 = 0,
     ignore_case: bool = false,
@@ -2324,7 +2585,9 @@ const GrepCtx = struct {
     re: ?regex.Regex,
     literal: []const u8,
     ignore_case: bool,
-    context: usize,
+    /// 每条命中前/后各显示多少行（非对称，仿 Select-String -Context / rg -A -B）
+    before: usize,
+    after: usize,
     limit: usize,
     file_label: []const u8,
     single_file: bool,
@@ -2383,8 +2646,9 @@ const GrepCtx = struct {
         var next_print: usize = 0;
         var mi: usize = 0;
         for (match_lines.items) |li| {
-            const ctx_start = li -| self.context;
-            const ctx_end = @min(lines.len, li + self.context + 1);
+            const ctx_start = li -| self.before;
+            // 饱和加法：before/after 可以很大（甚至 i64 上限），不能溢出
+            const ctx_end = @min(lines.len, li +| self.after +| 1);
             var j = @max(ctx_start, next_print);
             while (j < ctx_end) : (j += 1) {
                 const is_match = mi < match_lines.items.len and match_lines.items[mi] == j;
@@ -2459,6 +2723,14 @@ fn toolGrep(allocator: Allocator, io: Io, cwd: []const u8, args_json: []const u8
         }
     }
 
+    // 对称简写：context=N 等价 before=after=N（before/after 任一非零时 context 被忽略）
+    var ctx_before = args.before;
+    var ctx_after = args.after;
+    if (ctx_before <= 0 and ctx_after <= 0 and args.context > 0) {
+        ctx_before = args.context;
+        ctx_after = args.context;
+    }
+
     var ctx = GrepCtx{
         .allocator = allocator,
         .io = io,
@@ -2466,7 +2738,8 @@ fn toolGrep(allocator: Allocator, io: Io, cwd: []const u8, args_json: []const u8
         .re = re,
         .literal = args.pattern,
         .ignore_case = args.ignore_case,
-        .context = if (args.context > 0) @intCast(@min(args.context, 50)) else 0,
+        .before = if (ctx_before > 0) @intCast(ctx_before) else 0,
+        .after = if (ctx_after > 0) @intCast(ctx_after) else 0,
         .limit = if (args.limit > 0) @intCast(args.limit) else 100,
         .file_label = if (single_file) search_path else "",
         .single_file = single_file,
@@ -3316,6 +3589,213 @@ test "tools: edit edits[]——成功 / 重叠 / 不唯一 / 不匹配（全有�
     }
 }
 
+test "tools: edit replace_all——全量替换、数量回报、不唯一提示、与精确定位混用" {
+    var threaded: std.Io.Threaded = undefined;
+    const io = testIo(&threaded);
+    defer threaded.deinit();
+
+    const cwd = try std.process.currentPathAlloc(io, testing.allocator);
+    defer testing.allocator.free(cwd);
+
+    const root_name = "skynet_test_edit_replace_all";
+    const root = try std.fs.path.join(testing.allocator, &.{ cwd, root_name });
+    defer testing.allocator.free(root);
+    removeTree(io, testing.allocator, root);
+    defer removeTree(io, testing.allocator, root);
+
+    const file_json = "skynet_test_edit_replace_all/f.txt";
+
+    const readBack = struct {
+        fn call(a: std.mem.Allocator, io_: Io, cwd_: []const u8) ![]u8 {
+            const r = try execute(a, io_, cwd_, "read", "{\"path\":\"skynet_test_edit_replace_all/f.txt\"}");
+            defer if (r.display) |d| a.free(d);
+            defer a.free(r.content);
+            return a.dupe(u8, r.content);
+        }
+    }.call;
+
+    // 准备：4 处 foo（均为独立词，不会触发“切开标识符”拒绝）
+    {
+        const r = try execute(testing.allocator, io, cwd, "write", "{\"path\":\"skynet_test_edit_replace_all/f.txt\",\"content\":\"foo = 1;\\ncall(foo);\\nbar(foo, foo);\\n\"}");
+        defer testing.allocator.free(r.content);
+        defer if (r.display) |d| testing.allocator.free(d);
+        try testing.expect(!r.is_error);
+    }
+
+    // replace_all：4 处全换，成功消息报数量
+    {
+        const r = try execute(testing.allocator, io, cwd, "edit", "{\"path\":\"skynet_test_edit_replace_all/f.txt\",\"edits\":[{\"old_text\":\"foo\",\"new_text\":\"quux\",\"replace_all\":true}]}");
+        defer testing.allocator.free(r.content);
+        defer if (r.display) |d| testing.allocator.free(d);
+        try testing.expect(!r.is_error);
+        try testing.expect(std.mem.indexOf(u8, r.content, "4 occurrences") != null);
+        const content = try readBack(testing.allocator, io, cwd);
+        defer testing.allocator.free(content);
+        try testing.expect(std.mem.indexOf(u8, content, "quux = 1;") != null);
+        try testing.expect(std.mem.indexOf(u8, content, "call(quux);") != null);
+        try testing.expect(std.mem.indexOf(u8, content, "bar(quux, quux);") != null);
+        try testing.expect(std.mem.indexOf(u8, content, "foo") == null);
+    }
+
+    // 未开 replace_all 的多处命中：报错并提示 replace_all=true
+    {
+        const r = try execute(testing.allocator, io, cwd, "edit", "{\"path\":\"skynet_test_edit_replace_all/f.txt\",\"edits\":[{\"old_text\":\"quux\",\"new_text\":\"foo\"}]}");
+        defer testing.allocator.free(r.content);
+        defer if (r.display) |d| testing.allocator.free(d);
+        try testing.expect(r.is_error);
+        try testing.expect(std.mem.indexOf(u8, r.content, "4 occurrences") != null);
+        try testing.expect(std.mem.indexOf(u8, r.content, "replace_all=true") != null);
+    }
+
+    // 混用：一条精确定位 + 一条 replace_all
+    {
+        const r = try execute(testing.allocator, io, cwd, "edit", "{\"path\":\"skynet_test_edit_replace_all/f.txt\",\"edits\":[{\"old_text\":\"bar(\",\"new_text\":\"baz(\"},{\"old_text\":\"quux\",\"new_text\":\"x\",\"replace_all\":true}]}");
+        defer testing.allocator.free(r.content);
+        defer if (r.display) |d| testing.allocator.free(d);
+        try testing.expect(!r.is_error);
+        try testing.expect(std.mem.indexOf(u8, r.content, "2 edits in") != null);
+        try testing.expect(std.mem.indexOf(u8, r.content, "edits[1] -> 4 occurrences") != null);
+        const content = try readBack(testing.allocator, io, cwd);
+        defer testing.allocator.free(content);
+        try testing.expect(std.mem.indexOf(u8, content, "baz(x, x);") != null);
+    }
+    _ = file_json;
+}
+
+test "tools: edit replace_all——嵌入更长标识符的匹配被跳过并报告" {
+    var threaded: std.Io.Threaded = undefined;
+    const io = testIo(&threaded);
+    defer threaded.deinit();
+
+    const cwd = try std.process.currentPathAlloc(io, testing.allocator);
+    defer testing.allocator.free(cwd);
+
+    const root_name = "skynet_test_edit_replace_skip";
+    const root = try std.fs.path.join(testing.allocator, &.{ cwd, root_name });
+    defer testing.allocator.free(root);
+    removeTree(io, testing.allocator, root);
+    defer removeTree(io, testing.allocator, root);
+
+    const readBack = struct {
+        fn call(a: std.mem.Allocator, io_: Io, cwd_: []const u8) ![]u8 {
+            const r = try execute(a, io_, cwd_, "read", "{\"path\":\"skynet_test_edit_replace_skip/f.txt\"}");
+            defer if (r.display) |d| a.free(d);
+            defer a.free(r.content);
+            return a.dupe(u8, r.content);
+        }
+    }.call;
+
+    // 混合局面：独立出现的 foo 被替换，foobar 内的 foo 跳过并报告
+    {
+        const r = try execute(testing.allocator, io, cwd, "write", "{\"path\":\"skynet_test_edit_replace_skip/f.txt\",\"content\":\"foo(x)\\nfoobar = 2;\\ncall(foo);\\n\"}");
+        defer testing.allocator.free(r.content);
+        defer if (r.display) |d| testing.allocator.free(d);
+        try testing.expect(!r.is_error);
+    }
+    {
+        const r = try execute(testing.allocator, io, cwd, "edit", "{\"path\":\"skynet_test_edit_replace_skip/f.txt\",\"edits\":[{\"old_text\":\"foo\",\"new_text\":\"baz\",\"replace_all\":true}]}");
+        defer testing.allocator.free(r.content);
+        defer if (r.display) |d| testing.allocator.free(d);
+        try testing.expect(!r.is_error);
+        try testing.expect(std.mem.indexOf(u8, r.content, "Successfully replaced 2 occurrences") != null);
+        try testing.expect(std.mem.indexOf(u8, r.content, "Skipped 1 embedded occurrence") != null);
+        try testing.expect(std.mem.indexOf(u8, r.content, "`foobar` line 2") != null);
+        const content = try readBack(testing.allocator, io, cwd);
+        defer testing.allocator.free(content);
+        try testing.expect(std.mem.indexOf(u8, content, "baz(x)") != null);
+        try testing.expect(std.mem.indexOf(u8, content, "call(baz);") != null);
+        try testing.expect(std.mem.indexOf(u8, content, "foobar = 2;") != null);
+    }
+
+    // 全嵌入：零个可替换 → 报错、不写文件、建议用完整标识符
+    {
+        const r = try execute(testing.allocator, io, cwd, "write", "{\"path\":\"skynet_test_edit_replace_skip/f.txt\",\"content\":\"foobar = 2;\\n\"}");
+        defer testing.allocator.free(r.content);
+        defer if (r.display) |d| testing.allocator.free(d);
+        try testing.expect(!r.is_error);
+    }
+    {
+        const r = try execute(testing.allocator, io, cwd, "edit", "{\"path\":\"skynet_test_edit_replace_skip/f.txt\",\"edits\":[{\"old_text\":\"foo\",\"new_text\":\"baz\",\"replace_all\":true}]}");
+        defer testing.allocator.free(r.content);
+        defer if (r.display) |d| testing.allocator.free(d);
+        try testing.expect(r.is_error);
+        try testing.expect(std.mem.indexOf(u8, r.content, "sits inside a longer identifier") != null);
+        try testing.expect(std.mem.indexOf(u8, r.content, "Nothing was changed") != null);
+        try testing.expect(std.mem.indexOf(u8, r.content, "Use the full identifier (e.g. `foobar`)") != null);
+        const content = try readBack(testing.allocator, io, cwd);
+        defer testing.allocator.free(content);
+        try testing.expect(std.mem.indexOf(u8, content, "foobar = 2;") != null);
+    }
+}
+
+test "tools: read ranges——多窗口合并、绝对行号、越界提示" {
+    var threaded: std.Io.Threaded = undefined;
+    const io = testIo(&threaded);
+    defer threaded.deinit();
+
+    const cwd = try std.process.currentPathAlloc(io, testing.allocator);
+    defer testing.allocator.free(cwd);
+
+    const root_name = "skynet_test_read_ranges";
+    const root = try std.fs.path.join(testing.allocator, &.{ cwd, root_name });
+    defer testing.allocator.free(root);
+    removeTree(io, testing.allocator, root);
+    defer removeTree(io, testing.allocator, root);
+
+    {
+        const r = try execute(testing.allocator, io, cwd, "write", "{\"path\":\"skynet_test_read_ranges/f.txt\",\"content\":\"l1\\nl2\\nl3\\nl4\\nl5\\nl6\\nl7\\nl8\\n\"}");
+        defer testing.allocator.free(r.content);
+        defer if (r.display) |d| testing.allocator.free(d);
+        try testing.expect(!r.is_error);
+    }
+
+    const readCall = struct {
+        fn call(a: std.mem.Allocator, io_: Io, cwd_: []const u8, args: []const u8) ![]u8 {
+            const r = try execute(a, io_, cwd_, "read", args);
+            defer if (r.display) |d| a.free(d);
+            defer a.free(r.content);
+            return a.dupe(u8, r.content);
+        }
+    }.call;
+
+    // 两个窗口：绝对行号正确、窗口之间空行分隔、窗口外内容不出现
+    {
+        const content = try readCall(testing.allocator, io, cwd, "{\"path\":\"skynet_test_read_ranges/f.txt\",\"ranges\":[{\"offset\":2,\"limit\":2},{\"offset\":7,\"limit\":2}]}");
+        defer testing.allocator.free(content);
+        try testing.expect(std.mem.indexOf(u8, content, "2: l2") != null);
+        try testing.expect(std.mem.indexOf(u8, content, "3: l3") != null);
+        try testing.expect(std.mem.indexOf(u8, content, "7: l7") != null);
+        try testing.expect(std.mem.indexOf(u8, content, "8: l8") != null);
+        try testing.expect(std.mem.indexOf(u8, content, "4: l4") == null);
+        // 窗口 1（offset=2, limit=2）被 limit 截断 → 附续读提示；窗口 2 未必有（offset=7, limit=2 刚好到末尾）
+        try testing.expect(std.mem.indexOf(u8, content, "[Showing lines 2-3 of 8. Use offset=4 to continue.]") != null);
+    }
+
+    // ranges 存在时 offset/limit 被忽略
+    {
+        const content = try readCall(testing.allocator, io, cwd, "{\"path\":\"skynet_test_read_ranges/f.txt\",\"offset\":5,\"limit\":1,\"ranges\":[{\"offset\":2,\"limit\":1}]}");
+        defer testing.allocator.free(content);
+        try testing.expect(std.mem.indexOf(u8, content, "2: l2") != null);
+        try testing.expect(std.mem.indexOf(u8, content, "5: l5") == null);
+    }
+
+    // 越界窗口：给出提示而不是报错
+    {
+        const content = try readCall(testing.allocator, io, cwd, "{\"path\":\"skynet_test_read_ranges/f.txt\",\"ranges\":[{\"offset\":99,\"limit\":1}]}");
+        defer testing.allocator.free(content);
+        try testing.expect(std.mem.indexOf(u8, content, "beyond end of file") != null);
+    }
+
+    // 容错：ranges 传成单个对象（而非数组）也能解析（与 edit 的 edits 对称）
+    {
+        const content = try readCall(testing.allocator, io, cwd, "{\"path\":\"skynet_test_read_ranges/f.txt\",\"ranges\":{\"offset\":3,\"limit\":2}}");
+        defer testing.allocator.free(content);
+        try testing.expect(std.mem.indexOf(u8, content, "3: l3") != null);
+        try testing.expect(std.mem.indexOf(u8, content, "4: l4") != null);
+        try testing.expect(std.mem.indexOf(u8, content, "5: l5") == null);
+    }
+}
+
 test "tools: ls 递归（depth 参数、目录后缀、跳过规则、limit 提示）" {
     var threaded: std.Io.Threaded = undefined;
     const io = testIo(&threaded);
@@ -3756,6 +4236,134 @@ test "tools: grep 重叠上下文不重复输出，且不以换行结尾时不�
     }
 }
 
+test "tools: grep context 不设上限（超大值不溢出、不再钳制到 50）" {
+    var threaded: std.Io.Threaded = undefined;
+    const io = testIo(&threaded);
+    defer threaded.deinit();
+
+    const cwd = try std.process.currentPathAlloc(io, testing.allocator);
+    defer testing.allocator.free(cwd);
+
+    const root_name = "skynet_test_grep_ctx_max";
+    const root = try std.fs.path.join(testing.allocator, &.{ cwd, root_name });
+    defer testing.allocator.free(root);
+    removeTree(io, testing.allocator, root);
+    defer removeTree(io, testing.allocator, root);
+
+    // 120 行文件，匹配在第 60 行；context=100 时若仍钳制到 50，首尾行不会出现
+    {
+        var content = std.ArrayListUnmanaged(u8).empty;
+        defer content.deinit(testing.allocator);
+        for (0..120) |i| {
+            const line = try std.fmt.allocPrint(testing.allocator, "L{d}\\n", .{i + 1});
+            defer testing.allocator.free(line);
+            try content.appendSlice(testing.allocator, line);
+        }
+        const args = try std.fmt.allocPrint(testing.allocator, "{{\"path\":\"{s}/a.txt\",\"content\":\"{s}\"}}", .{ root_name, content.items });
+        defer testing.allocator.free(args);
+        const r = try execute(testing.allocator, io, cwd, "write", args);
+        defer testing.allocator.free(r.content);
+        defer if (r.display) |d| testing.allocator.free(d);
+        try testing.expect(!r.is_error);
+    }
+
+    {
+        const r = try execute(testing.allocator, io, cwd, "grep", "{\"pattern\":\"L60\",\"path\":\"skynet_test_grep_ctx_max\",\"context\":100}");
+        defer testing.allocator.free(r.content);
+        defer if (r.display) |d| testing.allocator.free(d);
+        try testing.expect(!r.is_error);
+        try testing.expect(std.mem.indexOf(u8, r.content, "Line 1- L1") != null);
+        try testing.expect(std.mem.indexOf(u8, r.content, "Line 60: L60") != null);
+        try testing.expect(std.mem.indexOf(u8, r.content, "Line 120- L120") != null);
+    }
+
+    // context 传 i64 上限：应视作“整个文件”，且不能因加法溢出崩溃
+    {
+        const r = try execute(testing.allocator, io, cwd, "grep", "{\"pattern\":\"L60\",\"path\":\"skynet_test_grep_ctx_max\",\"context\":9223372036854775807}");
+        defer testing.allocator.free(r.content);
+        defer if (r.display) |d| testing.allocator.free(d);
+        try testing.expect(!r.is_error);
+        try testing.expect(std.mem.indexOf(u8, r.content, "Line 1- L1") != null);
+        try testing.expect(std.mem.indexOf(u8, r.content, "Line 120- L120") != null);
+    }
+}
+
+test "tools: grep before/after 非对称上下文（context 为对称别名）" {
+    var threaded: std.Io.Threaded = undefined;
+    const io = testIo(&threaded);
+    defer threaded.deinit();
+
+    const cwd = try std.process.currentPathAlloc(io, testing.allocator);
+    defer testing.allocator.free(cwd);
+
+    const root_name = "skynet_test_grep_ba";
+    const root = try std.fs.path.join(testing.allocator, &.{ cwd, root_name });
+    defer testing.allocator.free(root);
+    removeTree(io, testing.allocator, root);
+    defer removeTree(io, testing.allocator, root);
+
+    {
+        const r = try execute(testing.allocator, io, cwd, "write", "{\"path\":\"skynet_test_grep_ba/a.txt\",\"content\":\"L1\\nL2\\nmatch\\nL4\\nL5\\n\"}");
+        defer testing.allocator.free(r.content);
+        defer if (r.display) |d| testing.allocator.free(d);
+        try testing.expect(!r.is_error);
+    }
+
+    // after=2：只看匹配行之后的 2 行
+    {
+        const r = try execute(testing.allocator, io, cwd, "grep", "{\"pattern\":\"match\",\"path\":\"skynet_test_grep_ba\",\"after\":2}");
+        defer testing.allocator.free(r.content);
+        defer if (r.display) |d| testing.allocator.free(d);
+        try testing.expect(std.mem.indexOf(u8, r.content, "Line 3: match") != null);
+        try testing.expect(std.mem.indexOf(u8, r.content, "Line 4- L4") != null);
+        try testing.expect(std.mem.indexOf(u8, r.content, "Line 5- L5") != null);
+        try testing.expect(std.mem.indexOf(u8, r.content, "Line 1- L1") == null);
+        try testing.expect(std.mem.indexOf(u8, r.content, "Line 2- L2") == null);
+    }
+
+    // before=2：只看匹配行之前的 2 行
+    {
+        const r = try execute(testing.allocator, io, cwd, "grep", "{\"pattern\":\"match\",\"path\":\"skynet_test_grep_ba\",\"before\":2}");
+        defer testing.allocator.free(r.content);
+        defer if (r.display) |d| testing.allocator.free(d);
+        try testing.expect(std.mem.indexOf(u8, r.content, "Line 1- L1") != null);
+        try testing.expect(std.mem.indexOf(u8, r.content, "Line 2- L2") != null);
+        try testing.expect(std.mem.indexOf(u8, r.content, "Line 4- L4") == null);
+    }
+
+    // 同时传 context 与 before/after：before/after 优先（context 被忽略）
+    {
+        const r = try execute(testing.allocator, io, cwd, "grep", "{\"pattern\":\"match\",\"path\":\"skynet_test_grep_ba\",\"context\":2,\"before\":0,\"after\":1}");
+        defer testing.allocator.free(r.content);
+        defer if (r.display) |d| testing.allocator.free(d);
+        try testing.expect(std.mem.indexOf(u8, r.content, "Line 4- L4") != null);
+        try testing.expect(std.mem.indexOf(u8, r.content, "Line 5- L5") == null);
+        try testing.expect(std.mem.indexOf(u8, r.content, "Line 2- L2") == null);
+    }
+}
+
+test "tools: webfetch 网络失败提示 use_proxy（按配置状态分级）" {
+    // 直连失败 + 代理已允许且已配置 → 建议 use_proxy=true
+    try testing.expect(std.mem.indexOf(u8, webfetchNetHint(error.TlsHandshakeFailed, false, true, true), "use_proxy=true") != null);
+    // 直连失败 + 未允许 → 告知用户，不提 use_proxy=true
+    try testing.expect(std.mem.indexOf(u8, webfetchNetHint(error.DnsFailed, false, false, true), "允许 AI 使用代理") != null);
+    try testing.expect(std.mem.indexOf(u8, webfetchNetHint(error.DnsFailed, false, false, true), "use_proxy=true") == null);
+    // 直连失败 + 已允许但未配置 → 提示配置
+    try testing.expect(std.mem.indexOf(u8, webfetchNetHint(error.Timeout, false, true, false), "No proxy is configured") != null);
+    // 已经走代理仍失败 → 建议改直连
+    try testing.expect(std.mem.indexOf(u8, webfetchNetHint(error.Timeout, true, true, true), "use_proxy=false") != null);
+    // HTTP 状态 / 证书错误不加网络提示
+    try testing.expectEqualStrings("", webfetchNetHint(error.HttpStatus, false, true, true));
+    try testing.expectEqualStrings("", webfetchNetHint(error.CertificateInvalid, false, true, true));
+
+    // 整句拼接：直连 TLS 失败 + 未配置代理
+    const r = try webfetchFail(testing.allocator, "https://www.google.com", 0, error.TlsHandshakeFailed, false, .{ .allow_tools = true, .with_proxy = null });
+    defer testing.allocator.free(r.content);
+    try testing.expect(r.is_error);
+    try testing.expect(std.mem.indexOf(u8, r.content, "TLS handshake failed") != null);
+    try testing.expect(std.mem.indexOf(u8, r.content, "No proxy is configured") != null);
+}
+
 test "tools: read 单行超字节上限时提示不再指向越界的 offset" {
     var threaded: std.Io.Threaded = undefined;
     const io = testIo(&threaded);
@@ -4032,6 +4640,58 @@ test "tools: 所有工具 schema 均为合法 JSON（编译期查不出的字符
     }
 }
 
+test "tools: 工具名（shell/glob）+ 旧名别名（bash/find）均可用" {
+    // schema 只宣传新名，旧名不出现在工具列表里
+    var has_shell = false;
+    var has_glob = false;
+    for (tool_defs) |def| {
+        if (std.mem.eql(u8, def.name, "shell")) has_shell = true;
+        if (std.mem.eql(u8, def.name, "glob")) has_glob = true;
+        try testing.expect(!std.mem.eql(u8, def.name, "bash"));
+        try testing.expect(!std.mem.eql(u8, def.name, "find"));
+    }
+    try testing.expect(has_shell and has_glob);
+
+    var threaded: std.Io.Threaded = undefined;
+    const io = testIo(&threaded);
+    defer threaded.deinit();
+
+    const cwd = try std.process.currentPathAlloc(io, testing.allocator);
+    defer testing.allocator.free(cwd);
+
+    const root_name = "skynet_test_tool_alias";
+    const root = try std.fs.path.join(testing.allocator, &.{ cwd, root_name });
+    defer testing.allocator.free(root);
+    removeTree(io, testing.allocator, root);
+    defer removeTree(io, testing.allocator, root);
+
+    // shell 与旧名 bash 都能执行命令（echo 跨平台）
+    for ([_][]const u8{ "shell", "bash" }) |name| {
+        const r = try execute(testing.allocator, io, cwd, name, "{\"command\":\"echo alias-hit\"}");
+        defer testing.allocator.free(r.content);
+        defer if (r.display) |d| testing.allocator.free(d);
+        try testing.expect(!r.is_error);
+        try testing.expect(std.mem.indexOf(u8, r.content, "alias-hit") != null);
+    }
+
+    // glob 与旧名 find 都能按模式找文件
+    {
+        const r = try execute(testing.allocator, io, cwd, "write", "{\"path\":\"skynet_test_tool_alias/a.zig\",\"content\":\"// a\"}");
+        defer testing.allocator.free(r.content);
+        defer if (r.display) |d| testing.allocator.free(d);
+        try testing.expect(!r.is_error);
+    }
+    for ([_][]const u8{ "glob", "find" }) |name| {
+        const args = try std.fmt.allocPrint(testing.allocator, "{{\"pattern\":\"*.zig\",\"path\":\"{s}\"}}", .{root_name});
+        defer testing.allocator.free(args);
+        const r = try execute(testing.allocator, io, cwd, name, args);
+        defer testing.allocator.free(r.content);
+        defer if (r.display) |d| testing.allocator.free(d);
+        try testing.expect(!r.is_error);
+        try testing.expect(std.mem.indexOf(u8, r.content, "a.zig") != null);
+    }
+}
+
 test "tools(linux): 后台子进程握着管道时，超时/取消也能按时返回（2026-10 挂死回归）" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var threaded: std.Io.Threaded = undefined;
@@ -4133,5 +4793,5 @@ test "tools: 落盘回执的行号与文件内容对齐（出处注释偏移）"
     const stub = try webfetchSavedStub(a, url, "/tmp/x.md", content, .markdown, false);
     // 文件里 "## Section" 位于第 4 行（1 注释 + 1 空行 + intro + 标题）
     try testing.expect(std.mem.find(u8, stub, "L4  ## Section") != null);
-    try testing.expect(std.mem.find(u8, stub, "hint: use read(offset/limit) or grep") != null);
+    try testing.expect(std.mem.find(u8, stub, "hint: use read (ranges=[{offset,limit}]) or grep") != null);
 }

@@ -403,7 +403,7 @@ skynet ask --max-context 2000 "继续"
 
 （注：该功能自 2026-10-14 起**默认关闭**（缓存优先），可在设置页开启。）
 
-### 3.14 终端命令（bash 工具）的超时与中断
+### 3.14 终端命令（shell 工具）的超时与中断
 
 - **默认 5 分钟超时**：AI 执行的终端命令默认最多跑 5 分钟，到点自动终止，工具结果
   返回 `Command timed out`（引导 AI 用 `timeout_ms` 参数调大；**不设上限**）。
@@ -423,10 +423,10 @@ AI 可以抓取 http(s) 网页阅读内容（无需任何 API key）：
 - **大页面落盘（2026-10-27）**：转换后正文 **>32KB** 时不再整页灌入上下文——写入
   `data/tmp/skynet-web-<hash8>.<md|txt|html>`（首行为 `<!-- source: URL -->`），
   工具只返回瘦身回执：路径、大小/行数、标题、h1-h3 大纲（带**文件行号**，直接对应
-  `read(offset=...)`），以及恒定提示 `hint: use read(offset/limit) or grep`。
+`read(ranges=[{offset,limit}])`），以及恒定提示 `hint: use read (ranges=[{offset,limit}]) or grep`。
   同一 URL+格式重复抓取覆盖同一文件（幂等）；`format=html` 不给大纲（原始 HTML）；
   无标题的纯代码/纯文本会注明"no outline"；落盘失败自动回退内联
-- `data/tmp/` 也是 bash 超长输出的落盘目录（`skynet-bash-*.txt`），启动时自动清理 7 天前的
+- `data/tmp/` 也是 shell 超长输出的落盘目录（`skynet-bash-*.txt`），启动时自动清理 7 天前的
   `skynet-*` 文件；该目录可随时整体删除
   （超时覆盖 DNS/连接与传输全过程——实际请求走系统 curl 的 `--max-time`/`--connect-timeout`；
   仅在系统无 curl、回退内置网络栈时，连接阶段的超时不受该参数约束）
@@ -451,7 +451,7 @@ AI 可以抓取 http(s) 网页阅读内容（无需任何 API key）：
 
 没有"不使用"档位：代理只在开关/参数开启时才生效，关掉相应开关即等于不使用。
 
-**工具如何用代理（2026-10-26 重构）**：`webfetch` 与 `bash` 都有可选的 `use_proxy: bool`
+**工具如何用代理（2026-10-26 重构）**：`webfetch` 与 `shell` 都有可选的 `use_proxy: bool`
 参数，**默认不传 = 不使用代理**（bash 子进程继承程序自身环境，程序不注入任何代理变量）。
 AI 在遇到 DNS 污染/连接超时时会带 `use_proxy=true` 重试，此时：
 

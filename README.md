@@ -2,7 +2,7 @@
 
 # SkyNet
 
-用 Zig 0.17 写的 TUI AI 编码助手，仿照 pi 提供 9 个工具（read / write / edit / bash / grep / find / ls / cd / webfetch）：
+用 Zig 0.17 写的 TUI AI 编码助手，仿照 pi 提供 9 个工具（read / write / edit / shell / grep / glob / ls / cd / webfetch）：
 流式对话、思考块、SQLite 持久化、工具输出折叠、上下文压缩（compaction）、prompt 缓存亲和；
 CLI 与 TUI 共用同一套 agent 逻辑。
 
@@ -11,7 +11,7 @@ CLI 与 TUI 共用同一套 agent 逻辑。
 日常验证在 Windows 上进行；**Linux 已完成适配与实测**（Arch WSL2：TUI、全部工具、剪贴板、代理按次启用、证书处理均验证通过），原生 Linux 桌面理论上一致，macOS 未验证。欢迎 PR，尤其欢迎 AI 写的代码——这个项目本身就是 AI 写的，PR 我也会用 AI 来审。
 
 代理采用显式启用模型：程序从不自行注入代理环境（程序自身环境里的代理变量也会被剔除，
-开关语义保证真实）；`webfetch` / `bash` 工具都有 `use_proxy` 参数，AI 遇到连接失败时
+开关语义保证真实）；`webfetch` / `shell` 工具都有 `use_proxy` 参数，AI 遇到连接失败时
 按次请求代理（需在设置页填写地址并允许 AI 使用）；证书无效的站点由设置项「允许抓取证书无效站点」控制（默认拒绝）。
 
 ## 免责声明（请务必阅读）
@@ -82,7 +82,7 @@ zig-out\bin\SkyNet.exe
 zig-out\bin\data\config.json      ← 配置
 zig-out\bin\data\skynet.db        ← 数据库
 zig-out\bin\data\logs\            ← 日志
-zig-out\bin\data\tmp\             ← 工具临时文件（bash 全文/webfetch 落盘页，可随时删）
+zig-out\bin\data\tmp\             ← 工具临时文件（shell 全文/webfetch 落盘页，可随时删）
 ```
 
 Scoop 安装时 `data` 是指向 `scoop\persist\skynet\data` 的 junction——升级/卸载（默认）都不动数据。

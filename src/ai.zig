@@ -624,6 +624,33 @@ pub const AI = struct {
         }
     }
 
+    /// Windows：std 的 `Bundle.rescanWindows` 用 `CertOpenSystemStoreW("ROOT")` 取根证书；
+    /// 该调用可能返回 ACCESS_DENIED（std 抛 error.Unexpected），导致首个 HTTPS 请求失败。
+    /// 改用显式 `CertOpenStore(SYSTEM_W, LOCAL_MACHINE|READONLY)` 枚举同一批根证书并预填
+    /// `ca_bundle`；同时设置 `now`，std 看到非 null 就不再走默认扫描。失败时保持原状。
+    fn preloadWindowsRoots(self: *AI) void {
+        if (@import("builtin").os.tag != .windows) return;
+        const c = &self.client.?;
+        const w = std.os.windows;
+        const crypt32 = w.crypt32;
+        const now = Io.Clock.real.now(self.io);
+        var root = [4:0]u16{ 'R', 'O', 'O', 'T' };
+        const flags: crypt32.CERT_STORE.FLAG = .{ .READONLY = true, .Reserved16 = 2 }; // LOCAL_MACHINE | READONLY
+        const store = crypt32.CertOpenStore(.SYSTEM_W, @bitCast(@as(u32, 0)), .NULL, flags, &root) orelse return;
+        defer _ = crypt32.CertCloseStore(store, .{});
+        var ctx = crypt32.CertEnumCertificatesInStore(store, null);
+        while (ctx) |context| : (ctx = crypt32.CertEnumCertificatesInStore(store, context)) {
+            const encoded = context.pbCertEncoded[0..context.cbCertEncoded];
+            const start: u32 = @intCast(c.ca_bundle.bytes.items.len);
+            c.ca_bundle.bytes.appendSlice(self.allocator, encoded) catch return;
+            c.ca_bundle.parseCert(self.allocator, start, now.toSeconds()) catch {
+                c.ca_bundle.bytes.items.len = start;
+                continue;
+            };
+        }
+        if (c.ca_bundle.bytes.items.len > 0) c.now = now;
+    }
+
     /// 取得可复用的 HTTP 客户端（首次调用时创建，含代理配置）
     fn getClient(self: *AI) *http.Client {
         if (self.client) |*c| return c;
@@ -643,6 +670,7 @@ pub const AI = struct {
                 self.client.?.initDefaultProxies(pa.allocator(), env) catch {};
             }
         }
+        self.preloadWindowsRoots();
         return &self.client.?;
     }
 
