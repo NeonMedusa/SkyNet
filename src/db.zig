@@ -880,14 +880,31 @@ pub const Db = struct {
         );
     }
 
-    /// 加载某会话的全部 role='summary' 消息行（懒加载显示用：摘要行在压缩区，
-    /// 不在保留区范围内，需单独取；通常 0~几条）。
-    pub fn loadSummaryRows(self: *Db, allocator: Allocator, session_id: i64) ![]const MessageRow {
-        return db_query.queryAll1(
+    /// 按主键加载单条消息（校验 session_id 归属）。走主键索引，不扫表。
+    pub fn loadMessageById(self: *Db, allocator: Allocator, session_id: i64, id: i64) !?MessageRow {
+        const rows = try db_query.queryAll2(
             &self.sess,
             allocator,
             MessageRow,
-            "SELECT " ++ message_cols ++ " FROM \"message\" WHERE session_id = ? AND role = 'summary' ORDER BY id",
+            "SELECT " ++ message_cols ++ " FROM \"message\" WHERE id = ? AND session_id = ? LIMIT 1",
+            id,
+            session_id,
+        );
+        if (rows.len == 0) return null;
+        return rows[0];
+    }
+
+    /// 加载某会话的全部 role='summary' 消息行（摘要行在压缩区；通常 0~几条）。
+    /// 走 compaction 表取 summary_message_id 后按主键取行，避免按 role 扫全会话消息
+    /// （曾因 `WHERE session_id=? AND role='summary'` 无索引导致 83k 行全表回表）。
+    pub fn loadSummaryRows(self: *Db, allocator: Allocator, session_id: i64) ![]const MessageRow {
+        return db_query.queryAll2(
+            &self.sess,
+            allocator,
+            MessageRow,
+            "SELECT " ++ message_cols ++ " FROM \"message\" WHERE session_id = ? AND id IN " ++
+                "(SELECT summary_message_id FROM \"compaction\" WHERE session_id = ? AND summary_message_id <> 0) ORDER BY id",
+            session_id,
             session_id,
         );
     }

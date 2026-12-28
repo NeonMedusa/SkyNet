@@ -1,5 +1,6 @@
 //! 系统剪贴板写入：Windows = Win32 CF_UNICODETEXT；
-//! Linux = wl-copy / xclip / xsel 外部命令链；WSL 追加 powershell.exe 互操通道（无 Wayland/X11 工具时）。
+//! Linux = wl-copy / xclip / xsel 外部命令链；WSL 追加 powershell.exe 互操通道（无 Wayland/X11 工具时）；
+//! KDE Plasma 追加 Klipper D-Bus 兜底（busctl，不需装 wl-clipboard）。
 //! 写失败返回 false（调用方决定提示），绝不 panic。
 const std = @import("std");
 const builtin = @import("builtin");
@@ -59,7 +60,8 @@ fn setTextWindows(allocator: Allocator, text: []const u8) bool {
     return true;
 }
 
-/// Linux：按可用性依次尝试 wl-copy（Wayland）/ xclip / xsel（X11）/ powershell.exe（WSL 互操作），stdin 喂入文本。
+/// Linux：按可用性依次尝试 wl-copy（Wayland）/ xclip / xsel（X11）/ powershell.exe（WSL 互操作）/
+/// busctl → Klipper D-Bus（KDE Plasma 兜底，无需装 wl-clipboard；文本走 argv，受 Linux 单参数 128KB 上限）。
 fn setTextPosix(io: Io, text: []const u8) bool {
     // WSL：无 Wayland/X11 剪贴板工具时的 Windows 互操作通道。
     // 必须取 stdin 原始字节再显式按 UTF-8 解码：直接管道会被控制台代码页转码（clip.exe 中文必乱码）。
@@ -76,27 +78,41 @@ fn setTextPosix(io: Io, text: []const u8) bool {
         &.{ "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps_script },
     };
     for (candidates) |argv| {
-        var child = std.process.spawn(io, .{
-            .argv = argv,
-            .stdin = .pipe,
-            .stdout = .ignore,
-            .stderr = .ignore,
-        }) catch continue; // 命令不存在 → 试下一个
+        if (runClipboardCmd(io, argv, text)) return true;
+    }
+    // KDE Klipper 兜底：busctl 随 systemd；`--` 防文本以 '-' 开头被当选项。
+    // 文本作 argv 传入（超 Linux 单参数 128KB 上限时 spawn 失败→false，属预期限制）。
+    const klipper_argv = [_][]const u8{
+        "busctl",                  "--user",               "--", "call", "org.kde.klipper", "/klipper",
+        "org.kde.klipper.klipper", "setClipboardContents", "s",  text,
+    };
+    return runClipboardCmd(io, &klipper_argv, null);
+}
+
+/// 跑一条剪贴板写入命令：stdin_text 非空时通过 stdin 喂文本（不限长度），否则走 argv（须为空）。
+/// 命令不存在/非零退出均返回 false（绝不 panic）。
+fn runClipboardCmd(io: Io, argv: []const []const u8, stdin_text: ?[]const u8) bool {
+    var child = std.process.spawn(io, .{
+        .argv = argv,
+        .stdin = if (stdin_text != null) .pipe else .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    }) catch return false; // 命令不存在 → 试下一个
+    if (stdin_text) |text| {
         if (child.stdin) |stdin| {
             stdin.writeStreamingAll(io, text) catch {};
             stdin.close(io);
-            // 已手动关闭 stdin，置空避免 Child.wait 清理阶段二次 close（std 0.17 将 EBADF 视为 ABA/use-after-free，debug 下 unreachable  panic）
+            // 已手动关闭 stdin，置空避免 Child.wait 清理阶段二次 close（std 0.17 将 EBADF 视为 ABA/use-after-free，debug 下 unreachable panic）
             child.stdin = null;
         }
-        const term = child.wait(io) catch {
-            // 未成功回收 → 才有资格 kill；wait 之后不能再 kill（std 不清 child.id，pid 可能已被复用）
-            child.kill(io);
-            continue;
-        };
-        switch (term) {
-            .exited => |code| if (code == 0) return true,
-            else => {},
-        }
     }
-    return false;
+    const term = child.wait(io) catch {
+        // 未成功回收 → 才有资格 kill；wait 之后不能再 kill（std 不清 child.id，pid 可能已被复用）
+        child.kill(io);
+        return false;
+    };
+    switch (term) {
+        .exited => |code| return code == 0,
+        else => return false,
+    }
 }

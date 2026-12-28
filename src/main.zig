@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const tui = @import("zigtui");
@@ -16,6 +17,13 @@ const paths = @import("paths.zig");
 const proxy = @import("proxy.zig");
 const display_mod = @import("display.zig");
 const model_table = @import("model_table.zig");
+
+/// 设置页编辑态底栏提示：Linux 终端的粘贴快捷键惯例是 Ctrl+Shift+V
+/// （Ctrl+V 是 Windows 终端行为，由终端自己接管为粘贴，不会到达应用）。
+const settings_edit_hint: []const u8 = if (builtin.os.tag == .windows)
+    "Enter 提交 · Esc 取消 · Ctrl+A 全选 · Ctrl+V 粘贴 · ←→/Home/End 移动光标"
+else
+    "Enter 提交 · Esc 取消 · Ctrl+A 全选 · Ctrl+Shift+V 粘贴 · ←→/Home/End 移动光标";
 
 // 显示文本纯函数（display.zig）——保留短名，避免大范围改调用点
 const toolBlockKind = display_mod.toolBlockKind;
@@ -209,6 +217,27 @@ fn settingLabel(id: SettingId) []const u8 {
         .proxy_allow_insecure => "允许抓取证书无效站点",
         .restore_defaults => "恢复默认设置",
     };
+}
+
+/// 设置页“代理地址”标签的状态文本（探测结果，不做网络请求）
+fn proxyStatusText(state: *const AppState, buf: []u8) []const u8 {
+    return switch (state.proxy_probe_state) {
+        .unset => "未设",
+        .invalid => "无效",
+        .checking => "检测中",
+        .ok => std.fmt.bufPrint(buf, "{d}ms", .{@max(state.proxy_probe_ms, 0)}) catch "超时",
+        .timeout => "超时",
+        .failed => "失败",
+    };
+}
+
+/// 设置页行标签（buf 由调用方提供；代理地址附带探测状态）
+fn settingLabelText(state: *const AppState, id: SettingId, buf: []u8) []const u8 {
+    const base = settingLabel(id);
+    if (id != .proxy_url) return base;
+    var sbuf: [24]u8 = undefined;
+    const status = proxyStatusText(state, &sbuf);
+    return std.fmt.bufPrint(buf, "{s}（{s}）", .{ base, status }) catch base;
 }
 
 /// 值的显示文本（buf 由调用方提供）
@@ -1041,6 +1070,170 @@ const StreamJob = struct {
 /// 剪贴板写入函数签名（生产环境用 clipboard.setText；测试可注入 fake）
 const ClipboardWriter = *const fn (Io, std.mem.Allocator, []const u8) bool;
 
+/// 设置页代理地址探测状态（对代理 host:port 做 TCP 连接，测握手延迟）
+const ProxyProbeState = enum {
+    unset,
+    invalid,
+    checking,
+    ok,
+    timeout,
+    failed,
+};
+
+const proxy_probe_timeout_ms: i64 = 1000;
+const proxy_probe_hard_timeout_ms: i64 = 1500;
+
+const ProxyProbeJob = struct {
+    io: Io,
+    host: [:0]u8,
+    port: u16,
+    refs: std.atomic.Value(u32) = .init(2),
+    done: std.atomic.Value(bool) = .init(false),
+    /// 0=未完成 1=ok 2=超时 3=失败
+    outcome: std.atomic.Value(u8) = .init(0),
+    latency_ms: std.atomic.Value(i64) = .init(0),
+};
+
+fn releaseProxyProbeJob(job: *ProxyProbeJob) void {
+    if (job.refs.fetchSub(1, .acq_rel) == 1) {
+        std.heap.page_allocator.free(job.host);
+        std.heap.page_allocator.destroy(job);
+    }
+}
+
+/// Windows 兜底：std.Io 的 connect 暂不支持 timeout；主线程 watchdog 负责显示超时
+fn proxyProbeBlockingIo(job: *ProxyProbeJob) u8 {
+    const opts: std.Io.net.IpAddress.ConnectOptions = .{ .mode = .stream };
+    if (std.Io.net.IpAddress.parse(job.host, job.port)) |addr| {
+        if (addr.connect(job.io, opts)) |stream| {
+            stream.close(job.io);
+            return 1;
+        } else |err| return if (err == error.Timeout) 2 else 3;
+    } else |_| {
+        if (std.Io.net.HostName.init(job.host)) |host_name| {
+            if (host_name.connect(job.io, job.port, opts)) |stream| {
+                stream.close(job.io);
+                return 1;
+            } else |err| return if (err == error.Timeout) 2 else 3;
+        } else |_| return 3;
+    }
+}
+
+/// 对一个已解析地址做非阻塞 TCP connect，poll 直到 deadline。
+/// 返回 1=成功 2=超时 3=失败（可尝试下一个地址）
+fn proxyProbePosixOne(info: *const std.c.addrinfo, deadline_ms: i64, nonblock_bit: c_int, io: Io) u8 {
+    const sa = info.addr orelse return 3;
+    const fd = std.c.socket(@intCast(info.family), @intCast(info.socktype), @intCast(info.protocol));
+    if (fd < 0) return 3;
+    defer _ = std.c.close(fd);
+
+    const fl = std.c.fcntl(fd, std.c.F.GETFL, @as(c_int, 0));
+    if (fl < 0) return 3;
+    if (std.c.fcntl(fd, std.c.F.SETFL, fl | nonblock_bit) < 0) return 3;
+
+    const rc = std.c.connect(fd, sa, info.addrlen);
+    if (rc == 0) return 1;
+    const err = std.c.errno(rc);
+    if (err != .INPROGRESS and err != .AGAIN) return 3;
+
+    while (true) {
+        const now = std.Io.Timestamp.now(io, .awake).toMilliseconds();
+        const remain = deadline_ms - now;
+        if (remain <= 0) return 2;
+        var pfds = [1]std.c.pollfd{.{
+            .fd = fd,
+            .events = @intCast(std.c.POLL.OUT),
+            .revents = 0,
+        }};
+        const prc = std.c.poll(&pfds, 1, @intCast(@min(remain, 1000)));
+        if (prc == 0) return 2;
+        if (prc < 0) {
+            if (std.c.errno(prc) == .INTR) continue;
+            return 3;
+        }
+        var so_err: c_int = 0;
+        var so_len: std.c.socklen_t = @sizeOf(c_int);
+        if (std.c.getsockopt(fd, @intCast(std.c.SOL.SOCKET), @intCast(std.c.SO.ERROR), @ptrCast(&so_err), &so_len) != 0) return 3;
+        if (so_err != 0) return 3;
+        return 1;
+    }
+}
+
+/// POSIX：getaddrinfo + 非阻塞 connect + poll 精确超时（std.Io 0.17 尚未实现 connect timeout）
+fn proxyProbePosix(job: *ProxyProbeJob, start_ms: i64) u8 {
+    const deadline_ms = start_ms + proxy_probe_timeout_ms;
+    var port_buf: [8]u8 = undefined;
+    const port_slice = std.fmt.bufPrint(port_buf[0..7], "{d}", .{job.port}) catch return 3;
+    port_buf[port_slice.len] = 0;
+    const port_ptr: [*:0]const u8 = @ptrCast(&port_buf);
+    var hints: std.c.addrinfo = std.mem.zeroes(std.c.addrinfo);
+    hints.family = @intCast(std.c.AF.UNSPEC);
+    hints.socktype = @intCast(std.c.SOCK.STREAM);
+    hints.protocol = @intCast(std.c.IPPROTO.TCP);
+    var res: ?*std.c.addrinfo = null;
+    const gai = std.c.getaddrinfo(job.host.ptr, port_ptr, &hints, &res);
+    if (@backingInt(gai) != 0) return 3;
+    defer if (res) |r| std.c.freeaddrinfo(r);
+
+    const nonblock_bit: c_int = @intCast(@as(u32, 1) << @bitOffsetOf(std.c.O, "NONBLOCK"));
+    var addr_info = res;
+    while (addr_info) |info| : (addr_info = info.next) {
+        const r = proxyProbePosixOne(info, deadline_ms, nonblock_bit, job.io);
+        if (r == 1) return 1;
+        if (r == 2) return 2;
+    }
+    return 3;
+}
+
+fn proxyProbeWorker(job: *ProxyProbeJob) void {
+    const start_ms = std.Io.Timestamp.now(job.io, .awake).toMilliseconds();
+    const outcome = if (builtin.os.tag == .windows)
+        proxyProbeBlockingIo(job)
+    else
+        proxyProbePosix(job, start_ms);
+    const elapsed = std.Io.Timestamp.now(job.io, .awake).toMilliseconds() - start_ms;
+    job.latency_ms.store(@max(elapsed, 0), .release);
+    job.outcome.store(outcome, .release);
+    job.done.store(true, .release);
+    releaseProxyProbeJob(job);
+}
+
+const ProxyProbeTarget = struct {
+    host: []const u8,
+    port: u16,
+};
+
+/// 从代理 URL 提取 TCP 探测目标（支持省略 scheme、HostName、IPv4/IPv6 与常见代理默认端口）
+fn parseProxyProbeTarget(url_in: []const u8, host_buf: []u8, url_buf: []u8) ?ProxyProbeTarget {
+    const url = if (std.mem.find(u8, url_in, "://") == null)
+        std.fmt.bufPrint(url_buf, "http://{s}", .{url_in}) catch return null
+    else
+        url_in;
+    const uri = std.Uri.parse(url) catch return null;
+    const scheme = uri.scheme;
+    const default_port: u16 = if (std.mem.eql(u8, scheme, "http"))
+        80
+    else if (std.mem.eql(u8, scheme, "https"))
+        443
+    else if (std.mem.eql(u8, scheme, "socks") or
+        std.mem.eql(u8, scheme, "socks4") or
+        std.mem.eql(u8, scheme, "socks4a") or
+        std.mem.eql(u8, scheme, "socks5") or
+        std.mem.eql(u8, scheme, "socks5h"))
+        1080
+    else
+        return null;
+    const host_comp = uri.host orelse return null;
+    var host = host_comp.toRaw(host_buf) catch return null;
+    if (host.len >= 2 and host[0] == '[' and host[host.len - 1] == ']') {
+        host = host[1 .. host.len - 1];
+    }
+    if (host.len == 0) return null;
+    const port = uri.port orelse default_port;
+    if (port == 0) return null;
+    return .{ .host = host, .port = port };
+}
+
 const AppState = struct {
     running: bool = true,
     mode: Mode = .normal,
@@ -1074,6 +1267,13 @@ const AppState = struct {
     /// 工具/AI 的基础环境：程序自身环境**剔除所有代理变量**
     /// （确保 use_proxy=false / for_ai=false 真实直连，不受 shell 里 HTTP_PROXY 干扰）
     tool_env: ?*std.process.Environ.Map = null,
+    /// 设置页代理地址的连通性探测（进入设置页/提交地址时启动后台 TCP connect）
+    proxy_probe_job: ?*ProxyProbeJob = null,
+    proxy_probe_state: ProxyProbeState = .unset,
+    proxy_probe_ms: i64 = 0,
+    proxy_probe_started_ms: i64 = 0,
+    /// 测试可关闭真实网络探测线程
+    proxy_probe_enabled: bool = true,
     /// 工具临时目录（<data>/tmp：bash 全文、webfetch 落盘页；空 = 回退系统 TEMP）
     tool_tmp_dir: []u8 = &.{},
     /// 设置页滚动偏移（顶部行号）与最近一次绘制的可视行数（滚动跟随用）
@@ -2730,7 +2930,45 @@ const AppState = struct {
 
         const tail_lo: i64 = if (checkpoint) |c| c.tail_start_id else 0;
         const tail_rows = db.loadMessagesRange(a, session_id, tail_lo, std.math.maxInt(i64)) catch &.{};
-        const summary_rows = db.loadSummaryRows(a, session_id) catch &.{};
+        // 只加载实际会用到的摘要行：最新 checkpoint 的摘要（历史需要）+ 当前
+        // 尾部元数据窗口里出现的摘要（显示物化需要）。绝不能按 role 扫全会话——
+        // 83k 条消息的会话会因此回表读完全部内容页（冷盘实测 ~2.4s）。
+        var summary_list = std.ArrayListUnmanaged(db_mod.MessageRow).empty;
+        for (tail_rows) |row| {
+            if (std.mem.eql(u8, row.role, "summary")) summary_list.append(a, row) catch {};
+        }
+        if (checkpoint) |cp| {
+            if (cp.summary_message_id != 0) {
+                var found = false;
+                for (summary_list.items) |r| {
+                    if (r.id == cp.summary_message_id) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    if (db.loadMessageById(a, session_id, cp.summary_message_id) catch null) |row| {
+                        if (std.mem.eql(u8, row.role, "summary")) summary_list.append(a, row) catch {};
+                    }
+                }
+            }
+        }
+        for (meta) |m| {
+            if (!std.mem.eql(u8, m.role, "summary")) continue;
+            var found = false;
+            for (summary_list.items) |r| {
+                if (r.id == m.id) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                if (db.loadMessageById(a, session_id, m.id) catch null) |row| {
+                    if (std.mem.eql(u8, row.role, "summary")) summary_list.append(a, row) catch {};
+                }
+            }
+        }
+        const summary_rows = summary_list.items;
 
         self.clearHistory();
         self.clearDisplay();
@@ -2754,7 +2992,7 @@ const AppState = struct {
             return;
         }
 
-        // 历史：摘要行（供摘要文本解析）+ 保留区。摘要行 id 均 < tail_start，拼接后仍升序
+        // 历史：摘要行（供摘要文本解析）+ 保留区
         var combined = std.ArrayListUnmanaged(db_mod.MessageRow).empty;
         combined.appendSlice(a, summary_rows) catch {};
         combined.appendSlice(a, tail_rows) catch {};
@@ -3405,6 +3643,7 @@ const AppState = struct {
         self.settingsMove(1); // 跳过组标题，定位到首个可选项
         self.menu_parent = parent;
         self.mode = .settings;
+        self.startProxyProbe();
     }
 
     /// 在可选项之间移动（跳过组标题；wrap）
@@ -3590,6 +3829,7 @@ const AppState = struct {
             self.config.setProxyUrl(self.allocator, raw);
             self.rebuildProxyEnv();
             self.config.save(self.io, self.allocator);
+            self.startProxyProbe();
             return;
         }
         const v = parseSettingNumber(raw) orelse return;
@@ -4601,6 +4841,84 @@ const AppState = struct {
             m.deinit();
             self.allocator.destroy(m);
             slot.* = null;
+        }
+    }
+
+    /// 释放当前探测任务（仅释放主线程引用；探测线程若仍在跑会自行释放它那一份）
+    fn releaseProxyProbe(self: *AppState) void {
+        if (self.proxy_probe_job) |job| {
+            self.proxy_probe_job = null;
+            releaseProxyProbeJob(job);
+        }
+    }
+
+    /// 触发一次代理地址 TCP 连通性/延迟探测（异步；不阻塞 TUI）
+    fn startProxyProbe(self: *AppState) void {
+        if (!self.proxy_probe_enabled) return;
+        self.releaseProxyProbe();
+        self.proxy_probe_ms = 0;
+        if (self.config.proxy_url.len > 0 and !proxy.isValidCustom(self.config.proxy_url)) {
+            self.proxy_probe_state = .invalid;
+            return;
+        }
+        var scratch = std.heap.ArenaAllocator.init(self.allocator);
+        defer scratch.deinit();
+        const url = proxy.resolveAny(scratch.allocator(), self.config.proxySettings(), self.environ_map) orelse {
+            self.proxy_probe_state = .unset;
+            return;
+        };
+        var host_buf: [254]u8 = undefined;
+        var url_buf: [300]u8 = undefined;
+        const target = parseProxyProbeTarget(url, &host_buf, &url_buf) orelse {
+            self.proxy_probe_state = .invalid;
+            return;
+        };
+        const host_copy = std.heap.page_allocator.dupeSentinel(u8, target.host, 0) catch {
+            self.proxy_probe_state = .failed;
+            return;
+        };
+        const job = std.heap.page_allocator.create(ProxyProbeJob) catch {
+            std.heap.page_allocator.free(host_copy);
+            self.proxy_probe_state = .failed;
+            return;
+        };
+        job.* = .{ .io = self.io, .host = host_copy, .port = target.port };
+        const thread = std.Thread.spawn(.{}, proxyProbeWorker, .{job}) catch {
+            std.heap.page_allocator.free(host_copy);
+            std.heap.page_allocator.destroy(job);
+            self.proxy_probe_state = .failed;
+            return;
+        };
+        thread.detach();
+        self.proxy_probe_job = job;
+        self.proxy_probe_state = .checking;
+        self.proxy_probe_started_ms = std.Io.Timestamp.now(self.io, .awake).toMilliseconds();
+    }
+
+    /// 主循环每帧轮询代理探测结果（含主线程超时兜底，防 DNS 卡死）
+    fn pollProxyProbe(self: *AppState) void {
+        if (self.proxy_probe_state != .checking) return;
+        const job = self.proxy_probe_job orelse {
+            self.proxy_probe_state = .failed;
+            return;
+        };
+        if (job.done.load(.acquire)) {
+            const outcome = job.outcome.load(.acquire);
+            self.proxy_probe_ms = @max(job.latency_ms.load(.acquire), 0);
+            self.proxy_probe_state = switch (outcome) {
+                1 => .ok,
+                2 => .timeout,
+                else => .failed,
+            };
+            self.proxy_probe_job = null;
+            releaseProxyProbeJob(job);
+            return;
+        }
+        const now = std.Io.Timestamp.now(self.io, .awake).toMilliseconds();
+        if (now - self.proxy_probe_started_ms >= proxy_probe_hard_timeout_ms) {
+            self.proxy_probe_state = .timeout;
+            self.proxy_probe_job = null;
+            releaseProxyProbeJob(job);
         }
     }
 
@@ -6389,6 +6707,7 @@ const AppState = struct {
         self.config.proxy_allow_tools = config_mod.Config.proxy_default_allow_tools;
         self.config.allow_insecure_cert = d.allow_insecure_cert;
         self.rebuildProxyEnv();
+        self.startProxyProbe();
         // 本会话立即生效
         self.auto_compact_pct = self.config.auto_compact_pct;
         self.keep_recent_tokens = self.config.keep_recent_tokens;
@@ -9014,6 +9333,7 @@ pub fn main(init: std.process.Init) !u8 {
         state.compact_buf.deinit(state.allocator);
 
         state.compact_reasoning_buf.deinit(state.allocator);
+        state.releaseProxyProbe();
         state.freeModelSelectModels();
         state.input.deinit();
         state.dialog_input.deinit();
@@ -9029,6 +9349,8 @@ pub fn main(init: std.process.Init) !u8 {
         state.streamWatchdog();
         // 异步压缩：消费摘要增量 / 完成收尾
         state.pumpCompaction();
+        // 设置页代理探测结果轮询（不阻塞主循环）
+        state.pollProxyProbe();
         // 发送拦截提示：封锁解除后复位提示标志（一次封锁只提示一条）
         state.refreshLimitNoticeFlag();
 
@@ -12062,7 +12384,8 @@ fn drawSettings(state: *AppState, area: Rect, buf: *Buffer) void {
         // 值区只画选区白底；插入光标用**真实终端光标**（与"编辑提供商"表单一致，
         // 终端原生闪烁，不冲突 IME）
         if (editing) {
-            x = drawTextAt(buf, x, y, settingLabel(id), .{ .fg = .white });
+            var label_buf: [64]u8 = undefined;
+            x = drawTextAt(buf, x, y, settingLabelText(state, id, &label_buf), .{ .fg = .white });
             const text = state.settings_edit_buf[0..state.settings_edit_len];
             const sel = state.settingsSelRange();
             const caret = state.settings_cursor;
@@ -12091,7 +12414,8 @@ fn drawSettings(state: *AppState, area: Rect, buf: *Buffer) void {
             y += 1;
             continue;
         }
-        _ = drawTextAt(buf, x, y, settingLabel(id), style);
+        var label_buf: [64]u8 = undefined;
+        _ = drawTextAt(buf, x, y, settingLabelText(state, id, &label_buf), style);
         var vb: [64]u8 = undefined;
         const vt = settingValueText(state, id, &vb);
         // 右对齐按**显示宽度**（中文 1 字 3 字节但占 2 列；用字节长度会参差不齐）
@@ -12113,7 +12437,7 @@ fn drawSettings(state: *AppState, area: Rect, buf: *Buffer) void {
     const hint_y = inner.y + inner.height - 1;
     if (hint_y >= y) {
         const hint = if (state.settings_edit)
-            "Enter 提交 · Esc 取消 · Ctrl+A 全选 · Ctrl+V 粘贴 · ←→/Home/End 移动光标"
+            settings_edit_hint
         else
             "（←→/Enter 调整；文本行 Enter 编辑；↑↓ 滚动）";
         _ = drawTextAt(buf, inner.x + 1, hint_y, hint, .{ .fg = .dark_gray });
@@ -16137,6 +16461,7 @@ test "设置页：打开/导航跳过组标题/循环与即时保存" {
     var state = AppState{};
     state.io = io;
     state.allocator = std.testing.allocator;
+    state.proxy_probe_enabled = false; // 测试不启动真实网络探测线程
     defer state.config.deinit(std.testing.allocator);
     defer {
         state.freeAllProxyEnvs();
@@ -16353,6 +16678,7 @@ test "设置页：代理行（来源循环 / 地址编辑提交 / 两开关）" 
     var state = AppState{};
     state.io = io;
     state.allocator = std.testing.allocator;
+    state.proxy_probe_enabled = false; // 测试不启动真实网络探测线程
     defer state.config.deinit(std.testing.allocator);
     defer {
         if (state.ai_env) |m| {
@@ -16425,6 +16751,97 @@ test "设置页：代理行（来源循环 / 地址编辑提交 / 两开关）" 
     defer if (saved.len > 0) std.testing.allocator.free(saved);
     try std.testing.expect(std.mem.indexOf(u8, saved, "\"proxy\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, saved, ".9.9.9:1234") != null); // 编辑后的最终值已落盘
+}
+
+test "设置页：代理地址标签显示探测状态" {
+    var state = AppState{};
+    state.allocator = std.testing.allocator;
+    defer state.config.deinit(std.testing.allocator);
+    var buf: [64]u8 = undefined;
+
+    state.proxy_probe_state = .unset;
+    try std.testing.expectEqualStrings("代理地址（未设）", settingLabelText(&state, .proxy_url, &buf));
+    state.proxy_probe_state = .invalid;
+    try std.testing.expectEqualStrings("代理地址（无效）", settingLabelText(&state, .proxy_url, &buf));
+    state.proxy_probe_state = .checking;
+    try std.testing.expectEqualStrings("代理地址（检测中）", settingLabelText(&state, .proxy_url, &buf));
+    state.proxy_probe_state = .ok;
+    state.proxy_probe_ms = 12;
+    try std.testing.expectEqualStrings("代理地址（12ms）", settingLabelText(&state, .proxy_url, &buf));
+    state.proxy_probe_state = .timeout;
+    try std.testing.expectEqualStrings("代理地址（超时）", settingLabelText(&state, .proxy_url, &buf));
+    state.proxy_probe_state = .failed;
+    try std.testing.expectEqualStrings("代理地址（失败）", settingLabelText(&state, .proxy_url, &buf));
+
+    // 其他设置标签不受影响
+    try std.testing.expectEqualStrings("自动压缩", settingLabelText(&state, .auto_compact, &buf));
+}
+
+test "代理探测：解析代理地址为 host/port" {
+    var hb: [254]u8 = undefined;
+    var ub: [300]u8 = undefined;
+    var t = parseProxyProbeTarget("127.0.0.1:7890", &hb, &ub).?;
+    try std.testing.expectEqualStrings("127.0.0.1", t.host);
+    try std.testing.expectEqual(@as(u16, 7890), t.port);
+    t = parseProxyProbeTarget("http://proxy.example:8080", &hb, &ub).?;
+    try std.testing.expectEqualStrings("proxy.example", t.host);
+    try std.testing.expectEqual(@as(u16, 8080), t.port);
+    t = parseProxyProbeTarget("https://[::1]:8443", &hb, &ub).?;
+    try std.testing.expectEqualStrings("::1", t.host);
+    try std.testing.expectEqual(@as(u16, 8443), t.port);
+    t = parseProxyProbeTarget("socks5://127.0.0.1", &hb, &ub).?;
+    try std.testing.expectEqual(@as(u16, 1080), t.port);
+    try std.testing.expect(parseProxyProbeTarget("ftp://x:1", &hb, &ub) == null);
+    try std.testing.expect(parseProxyProbeTarget("http://:80", &hb, &ub) == null);
+}
+
+test "代理探测：未设置/无效地址不启动后台线程" {
+    var state = AppState{};
+    state.allocator = std.testing.allocator;
+    defer state.config.deinit(std.testing.allocator);
+
+    state.startProxyProbe(); // 空地址 + 无环境变量
+    try std.testing.expectEqual(ProxyProbeState.unset, state.proxy_probe_state);
+    try std.testing.expect(state.proxy_probe_job == null);
+
+    state.config.setProxyUrl(std.testing.allocator, "ftp://bad:1");
+    state.startProxyProbe();
+    try std.testing.expectEqual(ProxyProbeState.invalid, state.proxy_probe_state);
+    try std.testing.expect(state.proxy_probe_job == null);
+}
+
+test "代理探测：本地监听端口返回延迟（异步探测）" {
+    var threaded: std.Io.Threaded = undefined;
+    threaded = .init(std.testing.allocator, .{});
+    const io = threaded.io();
+    defer threaded.deinit();
+
+    var state = AppState{};
+    state.io = io;
+    state.allocator = std.testing.allocator;
+    defer state.config.deinit(std.testing.allocator);
+    defer state.releaseProxyProbe();
+
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var server = try addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+
+    var url_buf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "127.0.0.1:{d}", .{port});
+    state.config.setProxyUrl(std.testing.allocator, url);
+    state.startProxyProbe();
+    try std.testing.expectEqual(ProxyProbeState.checking, state.proxy_probe_state);
+
+    var guard: usize = 0;
+    while (state.proxy_probe_state == .checking and guard < 400) : (guard += 1) {
+        state.pollProxyProbe();
+        if (state.proxy_probe_state != .checking) break;
+        Io.sleep(io, Io.Duration.fromMilliseconds(5), .awake) catch {};
+    }
+    try std.testing.expectEqual(ProxyProbeState.ok, state.proxy_probe_state);
+    try std.testing.expect(state.proxy_probe_ms >= 0);
+    state.releaseProxyProbe();
 }
 
 test "思考块 auto（硬编码）：思考时展开，正文开始时折叠" {

@@ -1,0 +1,28 @@
+# Normalize all text files to LF in the repository and in the working tree.
+# Prevents CRLF/LF-only diff noise across Windows and Linux.
+* text=auto eol=lf
+
+# Explicit binary types (never attempt line-ending conversion)
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.webp binary
+*.bmp binary
+*.pdf binary
+*.zip binary
+*.gz binary
+*.zst binary
+*.xz binary
+*.db binary
+*.sqlite binary
+*.wasm binary
+*.exe binary
+*.dll binary
+*.so binary
+*.dylib binary
+*.ttf binary
+*.otf binary
+*.woff binary
+*.woff2 binary

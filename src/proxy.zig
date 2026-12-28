@@ -40,6 +40,16 @@ pub fn resolveAny(
     return a.dupe(u8, env_url) catch null;
 }
 
+/// 轻量校验自定义代理地址（规则与 normalizeCustom 一致，不分配内存；
+/// 供设置页绘制代理状态使用）。
+pub fn isValidCustom(raw: []const u8) bool {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return false;
+    if (std.mem.find(u8, trimmed, "://") == null) return true;
+    const parsed = std.Uri.parse(trimmed) catch return false;
+    return std.mem.eql(u8, parsed.scheme, "http") or std.mem.eql(u8, parsed.scheme, "https");
+}
+
 /// 规范化自定义代理地址："127.0.0.1:7890" → "http://127.0.0.1:7890"。
 /// 非法（解析失败/非 http(s)/无主机）返回 null。
 pub fn normalizeCustom(a: std.mem.Allocator, raw: []const u8) ?[]u8 {
@@ -114,6 +124,16 @@ test "proxy：normalizeCustom" {
     try testing.expectEqualStrings("http://10.0.0.1:8080", v2);
     try testing.expect(normalizeCustom(a, "") == null);
     try testing.expect(normalizeCustom(a, "ftp://x:1") == null);
+}
+
+test "proxy：isValidCustom 与 normalizeCustom 规则一致" {
+    try testing.expect(!isValidCustom(""));
+    try testing.expect(!isValidCustom("   "));
+    try testing.expect(isValidCustom("127.0.0.1:7897"));
+    try testing.expect(isValidCustom("http://127.0.0.1:7897"));
+    try testing.expect(isValidCustom("https://proxy.example:8443"));
+    try testing.expect(!isValidCustom("ftp://x:1"));
+    try testing.expect(!isValidCustom("http://[bad"));
 }
 
 test "proxy：本地直连判定" {
